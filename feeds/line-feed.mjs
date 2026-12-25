@@ -192,6 +192,13 @@ export function matchVehicles(matches,positions,snapshot,distanceTolerance=800){
       shapeId:p.m.routeId,residuals:p.residuals,pairResiduals:p.pairs};
   }
 }
+// Read the verified ZIP's raw stop IDs without materializing trips or stop times.
+export function readStaticStopIds(zip) {
+  const rows=csv(unzip(zip,['stops.txt'])['stops.txt']);
+  const ids=new Set(rows.map(row=>row.stop_id));
+  if(!ids.size||ids.size!==rows.length||ids.has(undefined)||ids.has(''))throw Error('invalid_static_stop_ids');
+  return ids;
+}
 export function indexStatic(zip) {
   const files = unzip(zip, ['trips.txt', 'stop_times.txt', 'stops.txt', 'routes.txt']);
   const routes = csv(files['routes.txt']);

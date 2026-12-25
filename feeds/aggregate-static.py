@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import sys
+import subprocess
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from gtfs_static import AggregateError, build_generation, _atomic_bytes
@@ -69,6 +70,14 @@ def main():
     args=p.parse_args()
     if not 1<=args.days<=31: p.error('days must be 1..31')
     directory=os.environ.get('LINE_DATA_DIR',str(ROOT.parent/'data/lines'))
-    return rebuild(directory,scheduler.load_lines(),dt.date.fromisoformat(args.date),args.days)
+    result=rebuild(directory,scheduler.load_lines(),dt.date.fromisoformat(args.date),args.days)
+    # Optional independent sidecar after publication. A metadata failure is never
+    # a failed timetable generation and cannot overwrite the accepted ZIP.
+    if result==0 and os.environ.get('LINE_STOP_METADATA_ENABLED')=='true':
+        try:
+            metadata=subprocess.run([sys.executable,str(ROOT/'stop-metadata.py'),'--directory',directory,'--scheduled'],check=False,timeout=240)
+            if metadata.returncode!=0:print('Optional stop metadata unavailable',file=sys.stderr)
+        except (OSError,subprocess.TimeoutExpired):print('Optional stop metadata unavailable',file=sys.stderr)
+    return result
 
 if __name__=='__main__': sys.exit(main())

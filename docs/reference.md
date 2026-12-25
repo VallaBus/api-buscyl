@@ -99,3 +99,33 @@ Las pruebas usan datos sintéticos, un servidor local y transporte simulado; no 
 El código de este proyecto se distribuye bajo [GNU Affero General Public License, versión 3, únicamente (AGPL-3.0-only)](../LICENSE). Véase [DEPENDENCIES.md](../DEPENDENCIES.md) para dependencias de terceros. Los datos del proveedor, los servicios externos y sus marcas tienen sus propias condiciones; no se relicencian ni se conceden permisos sobre ellos mediante esta licencia.
 
 Al ofrecer una versión modificada del servicio por red, facilite a los usuarios el acceso al código fuente correspondiente conforme a la sección 13 de la AGPL.
+
+### Optional stop municipality metadata
+
+`LINE_STOP_METADATA_ENABLED=true` enables the optional sidecar (disabled by
+ default). `GET /v1/gtfs/aggregate/stop-metadata?sha256=<aggregate ZIP SHA-256>`
+ returns `{ "schemaVersion":1, "feedSha256":"…", "stops":[{"stopId":"…", "municipality":"…"}] }`.
+ The caller should supply the SHA of its imported static archive to prevent any
+ mismatch. The service returns 503 when sidecar coverage or generation identity
+ cannot be validated, and 404 when disabled. It never fetches the upstream API
+ in response to a metadata request. Source municipality names are preserved and
+ raw GTFS stop IDs remain unchanged; no standard GTFS fields are repurposed.
+
+ The existing nightly aggregate command optionally refreshes this separate
+ sidecar after successful static publication, using bulk cached topology and
+ municipality catalogues under the existing source budget. Failure leaves the
+ static archive and previously accepted matching sidecar untouched. No per-stop
+ requests are made. To enrich a pre-generated seed without any source traffic,
+ use saved authorized source files:
+
+ ```sh
+ python3 feeds/stop-metadata.py --directory "$LINE_DATA_DIR" \
+   --stops /path/to/retained/topology-stops.json \
+   --municipalities /path/to/retained/cartography-municipalities.json
+ ```
+
+ The command validates all aggregate stop IDs against the exact two-field source
+ municipality key and checks the aggregate archive hash. Data and internal source
+ hashes are kept in the data volume, not in the repository. Generation archives
+ are unchanged. Metadata remains optional to consumers and does not change
+ readiness or realtime behavior.

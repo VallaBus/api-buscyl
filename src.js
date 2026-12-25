@@ -13,6 +13,7 @@ import { createOriginBudget } from './feeds/origin-budget.mjs';
 import { createLineFeed } from './feeds/line-feed.mjs';
 import { serveAggregateStatic, createAggregateVerifier, aggregateSummary, configuredIds } from './feeds/aggregate-serve.mjs';
 import { createAggregateRT, publishedInputs } from './feeds/aggregate-rt.mjs';
+import { serveStopMetadata } from './feeds/stop-metadata.mjs';
 
 const API_VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
 const specs = {
@@ -204,6 +205,9 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
   if (u.pathname === '/gtfs/aggregate/trip-updates' || u.pathname === '/gtfs/aggregate/vehicle-positions' || u.pathname === '/gtfs/aggregate/stop-predictions') {
    if (!rtService) return respond(404,{error:'aggregate_realtime_disabled'});
    return rtService.serve(req,res,u.pathname.split('/').at(-1),respond);
+  }
+  if (u.pathname === '/gtfs/aggregate/stop-metadata') {
+   return serveStopMetadata(req,res,{query:u.searchParams,respond,verifier,enabled:enabled.aggregate});
   }
   if (u.pathname === '/gtfs/aggregate/status' || u.pathname === '/gtfs/aggregate/gtfs-static.zip') {
    return serveAggregateStatic(req, res, u.pathname, {lineDataDir, respond,verifier});
