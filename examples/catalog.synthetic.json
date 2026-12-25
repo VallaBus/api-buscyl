@@ -1,0 +1,15 @@
+{
+  "description": "Synthetic configuration example. Not valid for origin requests.",
+  "entries": [
+    {
+      "lineId": "00000000-0000-4000-8000-000000000001",
+      "operatorId": "TEST",
+      "publicCode": "T1"
+    },
+    {
+      "lineId": "00000000-0000-4000-8000-000000000002",
+      "operatorId": "TEST",
+      "publicCode": "T2"
+    }
+  ]
+}

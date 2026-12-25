@@ -1,0 +1,91 @@
+import datetime as dt
+import contextlib
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+spec = importlib.util.spec_from_file_location('scheduler', Path(__file__).resolve().parents[1] / 'feeds/line-scheduler.py')
+scheduler = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(scheduler)
+
+
+class SchedulerTest(unittest.TestCase):
+    def test_seventeen_lines_and_daily_deduplication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lines = [dict(lineId=f'00000000-0000-4000-8000-{n:012d}') for n in range(1, 18)]
+            env = dict(LINE_DATA_DIR=directory, LINE_LIST_JSON=json.dumps(lines))
+            calls = []
+            def generate(cmd, **kwargs):
+                calls.append(cmd)
+                return type('Result', (), dict(returncode=0))()
+            with patch.dict(os.environ, env, clear=True), patch.object(scheduler.subprocess, 'run', side_effect=generate), patch('sys.argv', ['scheduler', '--once']), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(scheduler.main(), 0)
+                self.assertEqual(len(calls), 17)
+                self.assertEqual(scheduler.main(), 0)
+                self.assertEqual(len(calls), 17)
+            status = json.loads((Path(directory) / '.scheduler-status.json').read_text())
+            self.assertEqual(len(status), 17)
+
+    def test_aggregate_runs_only_after_all_daily_line_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lines = [dict(lineId=f'00000000-0000-4000-8000-{n:012d}') for n in (1, 2)]
+            env = dict(LINE_DATA_DIR=directory, LINE_LIST_JSON=json.dumps(lines), LINE_AGGREGATE_ENABLED='true')
+            calls = []
+            def run(cmd, **kwargs):
+                calls.append(cmd)
+                if 'aggregate-static.py' in cmd[1]:
+                    dest=Path(directory)/'aggregate'; dest.mkdir(exist_ok=True)
+                    today=cmd[cmd.index('--date')+1]
+                    (dest/'status.json').write_text(json.dumps({'dateFrom':today,'status':'published'}))
+                return type('Result', (), dict(returncode=0))()
+            with patch.dict(os.environ, env, clear=True), patch.object(scheduler.subprocess,'run',side_effect=run), patch('sys.argv',['scheduler','--once']), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(scheduler.main(),0)
+                self.assertEqual(len(calls),3)
+                self.assertTrue(calls[2][1].endswith('aggregate-static.py'))
+                self.assertEqual(scheduler.main(),0)
+                self.assertEqual(len(calls),3)
+
+    def test_budget_exhaustion_stops_all_lines_even_with_force(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lines = [dict(lineId=f'00000000-0000-4000-8000-{n:012d}') for n in (1, 2)]
+            env = dict(LINE_DATA_DIR=directory, LINE_LIST_JSON=json.dumps(lines), LINE_AGGREGATE_ENABLED='true')
+            def exhausted(cmd, **kwargs):
+                reset = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)).isoformat()
+                (Path(directory) / '.origin-budget-exhausted.json').write_text(json.dumps(dict(resetAt=reset)))
+                return type('Result', (), dict(returncode=76))()
+            with patch.dict(os.environ, env, clear=True), patch.object(scheduler.subprocess, 'run', side_effect=exhausted) as run, patch('sys.argv', ['scheduler', '--once', '--force']), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(scheduler.main(), 1)
+                self.assertEqual(scheduler.main(), 1)
+                self.assertEqual(run.call_count, 1)
+            status = json.loads((Path(directory) / 'aggregate/status.json').read_text())
+            self.assertEqual(status['status'], 'failed')
+            self.assertFalse((Path(directory) / 'aggregate/current.json').exists())
+
+    def test_example_catalog_contains_unique_synthetic_lines(self):
+        catalog = Path(__file__).resolve().parents[1] / 'examples/catalog.synthetic.json'
+        with patch.dict(os.environ, {'LINE_CATALOG_FILE': str(catalog)}, clear=True):
+            lines = scheduler.load_lines()
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(len({line['lineId'] for line in lines}), 2)
+
+    def test_cooldown_stops_the_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lines = [dict(lineId=f'00000000-0000-4000-8000-{n:012d}') for n in (1, 2)]
+            env = dict(LINE_DATA_DIR=directory, LINE_LIST_JSON=json.dumps(lines))
+            def limited(cmd, **kwargs):
+                (Path(directory) / '.origin-cooldown.json').write_text(json.dumps(dict(until=time.time()+1800)))
+                return type('Result', (), dict(returncode=75))()
+            with patch.dict(os.environ, env, clear=True), patch.object(scheduler.subprocess, 'run', side_effect=limited) as run, patch('sys.argv', ['scheduler', '--once']), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(scheduler.main(), 1)
+                self.assertEqual(scheduler.main(), 1)
+                self.assertEqual(run.call_count, 1)
+
+
+if __name__ == '__main__':
+    unittest.main()

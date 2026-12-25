@@ -1,0 +1,18 @@
+{
+  "name": "cyl-transit-cache",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node src.js",
+    "test": "node --test && python3 -m unittest discover -s test -p \"*_test.py\""
+  },
+  "engines": {
+    "node": ">=24.22.3 <25"
+  },
+  "dependencies": {
+    "gtfs-realtime-bindings": "^3.0.0",
+    "socks-proxy-agent": "^10.1.0"
+  },
+  "license": "AGPL-3.0-only"
+}
