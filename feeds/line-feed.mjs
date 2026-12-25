@@ -323,9 +323,9 @@ function verifiedCandidate(snapshot,match,link,{maxDelay,maxSpread}) {
   return {tripId:link.tripId,serviceDate:link.date,serviceDaySafe:true,start,end,score:Math.abs(offset),offset,spread,
     updates,stops:t.arrivals.map(a=>({stopId:a.iIdParada,sequence:a.iOrden+1}))};
 }
-export function createLineFeed({ cached, upstream, positionsFor, now, snapshotDir, staticZip, routes = [], maxAgeMs = 90000, maxDelay = 1200, margin = 180, maxSpread = 600, distanceTolerance = 800, receptionTimestamp = false, responseCacheMs = 0, verifiedLinks = [], minStops = 2, minSpanSeconds = 60, inferenceMode = 'shadow', inferenceOptions = {}, realtimeSampling = {} }) {
-  const snapshotCache = new Map();
-  let staticIndex, positionCache = new Map();
+export function createLineFeed({ cached, upstream, positionsFor, now, snapshotDir, staticZip, routes = [], maxAgeMs = 90000, maxDelay = 1200, margin = 180, maxSpread = 600, distanceTolerance = 800, receptionTimestamp = false, responseCacheMs = 0, verifiedLinks = [], minStops = 2, minSpanSeconds = 60, inferenceMode = 'shadow', inferenceOptions = {}, realtimeSampling = {},readSourceFile=readFile }) {
+  const snapshotCache = new Map(),pendingSnapshots=new Map(),snapshotMissing=new Set();
+  let staticIndex,staticIndexFlight,generation,demandMembership, positionCache = new Map();
   if (!['shadow','publish','disabled'].includes(inferenceMode)) throw Error('invalid_inference_mode');
   const tracker = createInferenceTracker({maxAgeMs, ...inferenceOptions});
   let associationRecords=new Map(),revision=0;
@@ -337,19 +337,38 @@ export function createLineFeed({ cached, upstream, positionsFor, now, snapshotDi
       Number.isFinite(r.positionAt)&&now()>=r.positionAt&&now()-r.positionAt<=maxAgeMs));
   }
   let samplingHistory = null;
+  async function loadStaticIndex(){
+    if(staticIndex)return;
+    if(!staticIndexFlight){
+      staticIndexFlight=(async()=>{
+        const bytes=await readSourceFile(staticZip);
+        const index=indexStatic(bytes),digest=createHash('sha256').update(bytes).digest('hex');
+        staticIndex=index;generation=digest;
+      })();
+    }
+    const work=staticIndexFlight;
+    try{await work;}finally{if(staticIndexFlight===work)staticIndexFlight=null;}
+  }
   async function loadSnapshot(date) {
     if (!snapshotDir || !staticZip) throw new Error('feed_not_configured');
+    if(snapshotMissing.has(date))throw Object.assign(Error('snapshot_missing'),{code:'ENOENT'});
     if (snapshotCache.has(date)) return snapshotCache.get(date);
-    const snapshot = JSON.parse(await readFile(`${snapshotDir}/${date}.json`, 'utf8'));
-    if (snapshot.date !== date) throw new Error('snapshot_date_mismatch');
-    if (!staticIndex) staticIndex = indexStatic(await readFile(staticZip));
-    const checked = validateStatic(snapshot, staticIndex);
-    hydrateValidatedShapes(snapshot,staticIndex);
-    const generation=createHash('sha256').update(await readFile(staticZip)).digest('hex');
-    const result = {snapshot, checked, generation};
-    if (snapshotCache.size >= 3) snapshotCache.delete(snapshotCache.keys().next().value);
-    snapshotCache.set(date, result);
-    return result;
+    if(pendingSnapshots.has(date))return pendingSnapshots.get(date);
+    const pending=(async()=>{
+      let raw;
+      try{raw=await readSourceFile(`${snapshotDir}/${date}.json`,'utf8');}
+      catch(e){if(e.code==='ENOENT'){if(snapshotMissing.size>=64)snapshotMissing.delete(snapshotMissing.values().next().value);snapshotMissing.add(date);}throw e;}
+      const snapshot=JSON.parse(raw);
+      if(snapshot.date!==date)throw Error('snapshot_date_mismatch');
+      await loadStaticIndex();
+      const checked=validateStatic(snapshot,staticIndex);
+      hydrateValidatedShapes(snapshot,staticIndex);
+      const result={snapshot,checked,generation};
+      if(snapshotCache.size>=3)snapshotCache.delete(snapshotCache.keys().next().value);
+      snapshotCache.set(date,result);return result;
+    })();
+    pendingSnapshots.set(date,pending);
+    try{return await pending;}finally{if(pendingSnapshots.get(date)===pending)pendingSnapshots.delete(date);}
   }
   async function loadServicePlan() {
     const date = dateFormatter.format(new Date(now()));
@@ -373,6 +392,31 @@ export function createLineFeed({ cached, upstream, positionsFor, now, snapshotDi
       trips:days.flatMap(day => day.snapshot.trips.map(t => ({...t, serviceDate:day.snapshot.date})))};
     const checked = {stopCodes:new Map(days.flatMap(day => [...day.checked.stopCodes])),tripHeadsigns:new Map(days.flatMap(day=>[...day.checked.tripHeadsigns]))};
     return { date, snapshot, checked, generation:currentDay.generation };
+  }
+  // Local-only plan for explicitly requested demand. The full line ZIP proves
+  // identities; current validated service snapshots determine active service.
+  async function interestPlan(request) {
+    const {snapshot,checked}=await loadServicePlan();
+    if(snapshot.line.iIdLinea!==request.routeId)throw Error('wrong_line');
+    const t=now(),ahead=(realtimeSampling.lookAheadSeconds??1200)*1000,behind=(realtimeSampling.lookBehindSeconds??1200)*1000;
+    if(!demandMembership){
+      const shapeIds=new Set(),stopIds=new Set();
+      for(const tr of staticIndex.trips.values())if(tr.route_id===snapshot.line.iIdLinea)shapeIds.add(tr.shape_id);
+      for(const row of staticIndex.times.values())if(staticIndex.trips.get(row.trip_id)?.route_id===snapshot.line.iIdLinea&&staticIndex.stops.has(row.stop_id))stopIds.add(row.stop_id);
+      demandMembership={shapeIds,stopIds};
+    }
+    if(request.kind==='stop-predictions'){
+      const known=request.stopIds.filter(id=>demandMembership.stopIds.has(id));
+      const active=known.filter(id=>snapshot.trips.some(tr=>
+        Date.parse(tr.trip.dtHora)<=t+ahead&&Date.parse(tr.trip.dtHoraLlegada)>=t-behind&&
+        tr.arrivals.some(a=>a.iIdParada===id)));
+      return {known,active,predictions:(id,rows,receivedAt)=>makeStopPredictions(snapshot,
+        rows.filter(e=>e?.iIdParada===id).map(e=>({...e,receivedAt})),checked)};
+    }
+    const selected=request.shapeIds??routes;
+    const known=selected.filter(id=>routes.includes(id)&&demandMembership.shapeIds.has(id));
+    const {activeRoutes}=selectEstimationStops(snapshot,routes,t,realtimeSampling);
+    return {known,active:known.filter(id=>activeRoutes.includes(id))};
   }
   async function refresh() {
     const recordRevision=++revision;
@@ -593,5 +637,5 @@ export function createLineFeed({ cached, upstream, positionsFor, now, snapshotDi
       res.writeHead(503, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify({ error: 'feed_unavailable', detail: error.message }));
     }
   }
-  return { serve, current, positionPlan, positionOutput, isAssociationCurrent, invalidateAssociations, cachedStopPredictions:()=>last?.predictions ?? [] };
+  return { serve, current, interestPlan, positionPlan, positionOutput, isAssociationCurrent, invalidateAssociations, cachedStopPredictions:()=>last?.predictions ?? [] };
 }

@@ -13,7 +13,7 @@ const json=async file=>JSON.parse(await readFile(file,'utf8'));
 export async function publishedInputs(lineDataDir,verifier=createAggregateVerifier({lineDataDir})){
   const v=await verifier.current();
   if(!v.operational)throw Error(v.status==='not_yet_valid'?'aggregate_not_yet_valid':'aggregate_expired');
-  return {generationId:v.generationId,expected:v.expected,lineGenerations:v.manifest.inputs.lineGenerations};
+  return {generationId:v.generationId,staticSha256:v.manifest.sha256,expected:v.expected,lineGenerations:v.manifest.inputs.lineGenerations};
 }
 
 // Use the very same per-line materializer and shared origin caches as direct

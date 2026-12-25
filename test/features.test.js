@@ -2,17 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {features} from '../feeds/features.mjs';
 test('no selected lines, no background producers; selected defaults only GPS',()=>{
- assert.deepEqual(features({}),{selected:false,updates:false,aggregate:false,rt:false,vp:false,tu:false,predictions:false,batchedVp:true});
+ assert.deepEqual(features({}),{selected:false,updates:false,aggregate:false,rt:false,rtMode:'demand',vp:false,tu:false,predictions:false,batchedVp:true});
  assert.equal(features({LINE_SELECTION:'[]'}).updates,false);
  assert.equal(features({LINE_AGGREGATE_ENABLED:'true',LINE_AGGREGATE_RT_ENABLED:'true'}).rt,false);
  assert.equal(features({LINE_CATALOG_FILE:'/missing/catalog'}).updates,false);
  assert.equal(features({LINE_LIST_JSON:'[{}]'}).updates,false);
  for(const env of [{LINE_SELECTION:'all'},{LINE_LIST_JSON:'[{"lineId":"00000000-0000-4000-8000-000000000001"}]'}]){
-   const f=features(env);assert.equal(f.updates,true);assert.equal(f.aggregate,true);assert.equal(f.vp,true);assert.equal(f.tu,false);
+   const f=features(env);assert.equal(f.updates,true);assert.equal(f.aggregate,true);assert.equal(f.vp,true);assert.equal(f.tu,false);assert.equal(f.predictions,true);
  }
  assert.equal(features({LINE_SELECTION:'all',LINE_UPDATES_ENABLED:'false',LINE_AGGREGATE_RT_ENABLED:'false'}).updates,false);
  assert.equal(features({LINE_SELECTION:'all',LINE_AGGREGATE_RT_ENABLED:'false'}).vp,false);
- assert.equal(features({LINE_SELECTION:'all',LINE_AGGREGATE_TU_ENABLED:'true',LINE_AGGREGATE_PREDICTIONS_ENABLED:'true'}).predictions,true);
+ assert.equal(features({LINE_SELECTION:'all',LINE_AGGREGATE_RT_MODE:'periodic',LINE_AGGREGATE_TU_ENABLED:'true',LINE_AGGREGATE_PREDICTIONS_ENABLED:'true'}).predictions,true);
+ assert.equal(features({LINE_SELECTION:'all',LINE_AGGREGATE_RT_MODE:'demand',LINE_AGGREGATE_PREDICTIONS_ENABLED:'false'}).predictions,false);
 });
 test('direct API with no catalogue makes no background requests and obeys finite origin ledger',async()=>{
  const {createServer}=await import('node:http');

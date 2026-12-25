@@ -7,6 +7,7 @@ import { createReadStream, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createSchedulerSupervisor, schedulerProcessGroup } from './feeds/scheduler-supervisor.mjs';
+import { createDemandRT } from './feeds/demand-rt.mjs';
 import { features, selection } from './feeds/features.mjs';
 import { createOriginBudget } from './feeds/origin-budget.mjs';
 import { createLineFeed } from './feeds/line-feed.mjs';
@@ -66,7 +67,7 @@ export function proxyFetch(proxyUrl) {
   request.on('error',reject); if(options.body) request.write(options.body); request.end();
  });
 }
-export function createService({getWorkerStatus=()=>({enabled:features().updates,state:'not_started',running:false}),verifiedLinks, baseUrl=process.env.ORIGIN_URL || 'https://jcylits.gmv.com/mobileappgatewayserviceapi/api/', fetchFn=process.env.OUTBOUND_PROXY_URL ? proxyFetch(process.env.OUTBOUND_PROXY_URL) : directFetch, timeout=numeric('ORIGIN_TIMEOUT_MS',10000), ttl={static:numeric('STATIC_TTL_MS',3600000),schedule:numeric('SCHEDULE_TTL_MS',300000),realtime:numeric('REALTIME_TTL_MS',15000)}, staleMs=numeric('STALE_MAX_MS',60000), vehicleRetentionMs=numeric('VEHICLE_RETENTION_MS',90000), maxEntries=numeric('CACHE_MAX_ENTRIES',500), now=()=>Date.now(), originBudget=createOriginBudget({directory:process.env.LINE_DATA_DIR || fileURLToPath(new URL('./data/lines/',import.meta.url))})}={}) {
+export function createService({getWorkerStatus=()=>({enabled:features().updates,state:'not_started',running:false}),verifiedLinks, baseUrl=process.env.ORIGIN_URL || 'https://jcylits.gmv.com/mobileappgatewayserviceapi/api/', fetchFn=process.env.OUTBOUND_PROXY_URL ? proxyFetch(process.env.OUTBOUND_PROXY_URL) : directFetch, timeout=numeric('ORIGIN_TIMEOUT_MS',10000), ttl={static:numeric('STATIC_TTL_MS',3600000),schedule:numeric('SCHEDULE_TTL_MS',300000),realtime:numeric('REALTIME_TTL_MS',15000)}, staleMs=numeric('STALE_MAX_MS',60000), vehicleRetentionMs=numeric('VEHICLE_RETENTION_MS',90000), maxEntries=numeric('CACHE_MAX_ENTRIES',500), now=()=>Date.now(), readLineManifest=readFile, readSnapshotFile=readFile, originBudget=createOriginBudget({directory:process.env.LINE_DATA_DIR || fileURLToPath(new URL('./data/lines/',import.meta.url))})}={}) {
  const enabled=features();
  const entries=new Map(), inflight=new Map(), vehicles=new Map();
  async function originFetch(url, options) {
@@ -83,7 +84,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
   } return inflight.get(key);
  }
  // Cache positions per route while batching misses into one origin request.
- async function positionsFor(routes) {
+ async function positionsFor(routes, deadline) {
   const ids = [...new Set(routes)].sort(), t = now();
   const missing = ids.filter(id => {
    const key = 'position-route:' + id, entry = entries.get(key);
@@ -91,7 +92,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
   });
   let batch;
   const results = await Promise.all(ids.map(id => cached('position-route:' + id, 'realtime', async () => {
-   batch ??= upstream('vehiclestatus/vehiclepositions', {}, missing.length ? missing : ids);
+   batch ??= upstream('vehiclestatus/vehiclepositions', {}, missing.length ? missing : ids,deadline);
    const data = await batch;
    if (!data || typeof data !== 'object' || Array.isArray(data) ||
        (data[id] !== undefined && !Array.isArray(data[id]))) throw Error('Invalid origin response');
@@ -104,24 +105,30 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    results.some(r => r.meta.cache === 'refreshed') ? 'refreshed' : 'fresh',
    ...(stale ? {warning:'origin_unavailable'} : {})} };
  }
- async function upstream(path, params, body) {
+ async function upstream(path, params, body,deadline) {
   const url=new URL(path,baseUrl.endsWith('/')?baseUrl:baseUrl+'/'); for(const [k,v] of Object.entries(params))url.searchParams.set(k,v);
-  const response=await originFetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(timeout)});
+  const remaining=deadline===undefined?timeout:Math.min(timeout,Math.ceil(deadline-now()));
+  if(!(remaining>0))throw Error('demand_expired');
+  const response=await originFetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(remaining)});
   if(!response.ok) { const error = Error(`origin_http_${response.status}`); error.status = response.status;
    error.retryAfter = response.headers?.get?.('retry-after'); throw error; } return response.json();
  }
  function validate(name, query){
   const spec=specs[name]; if(!spec) return null; const p={}; for(const key of spec[1]) {const v=query.get(key); if(!v || v.length>128) throw Error(`Invalid ${key}`); if(['routeAppId','routePointAppId','serviceJourneyAppId'].includes(key) && !uuid.test(v))throw Error(`Invalid ${key}`); if(key==='organizationAppId'&&!/^[A-Za-z0-9_-]{1,32}$/.test(v))throw Error(`Invalid ${key}`); if(key==='date') {const d=new Date(v+'T00:00:00Z');if(!/^\d{4}-\d{2}-\d{2}$/.test(v)||!Number.isFinite(d.getTime())||d.toISOString().slice(0,10)!==v)throw Error('Invalid date');} p[key]=v; } return {spec,p};
  }
- const lineFeeds = new Map();
+ const lineFeeds = new Map(), pendingLineFeeds=new Map();
  const lineDataDir = process.env.LINE_DATA_DIR || fileURLToPath(new URL('./data/lines/', import.meta.url));
  const verifier=createAggregateVerifier({lineDataDir,now,getRuntimeStatus:()=>({scheduler:getWorkerStatus(),budget:originBudget.status()})});
  async function getLineFeed(id) {
   if (!uuid.test(id)) throw new Error('invalid_line_id');
   id = id.toLowerCase();
   const directory = await realpath(path.join(lineDataDir, id, 'current'));
-  if (!lineFeeds.has(id) || lineFeeds.get(id).directory !== directory) {
-   const manifest = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
+  const key=JSON.stringify([id,directory]);
+  if(lineFeeds.has(key))return lineFeeds.get(key);
+  if(pendingLineFeeds.has(key))return pendingLineFeeds.get(key);
+  if(pendingLineFeeds.size>=64)throw Error('line_feed_queue_full');
+  const pending=(async()=>{
+   const manifest = JSON.parse(await readLineManifest(path.join(directory, 'manifest.json'), 'utf8'));
    if (manifest.lineId !== id || !Array.isArray(manifest.routeIds) || !manifest.routeIds.length || manifest.routeIds.length > 50 || manifest.routeIds.some(route => !uuid.test(route))) throw new Error('invalid_line_manifest');
    const links = verifiedLinks ?? [];
    if (!Array.isArray(links) || links.some(link => !link || !uuid.test(link.routeId || '') ||
@@ -149,13 +156,14 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
        inferenceOptions.maxPositionError > 800 || inferenceOptions.maxSkewMs > 90000)
      throw Error('unsafe_inference_thresholds');
    const feed = createLineFeed({ cached, upstream, positionsFor, now, inferenceMode, inferenceOptions, routes: manifest.routeIds, responseCacheMs: 15000, receptionTimestamp: false, verifiedLinks:links, minStops, minSpanSeconds:numeric('LINE_MATCH_MIN_SPAN_SECONDS',60), snapshotDir: directory, staticZip: path.join(directory, 'gtfs-static.zip'),
-    maxAgeMs: numeric('LINE_REALTIME_MAX_AGE_MS', 90000), maxDelay: numeric('LINE_MAX_DELAY_SECONDS', 1200), margin: numeric('LINE_MATCH_MARGIN_SECONDS', 180), maxSpread: numeric('LINE_MAX_SPREAD_SECONDS', 600), distanceTolerance: numeric('LINE_DISTANCE_TOLERANCE_METRES', 800), realtimeSampling });
+    readSourceFile:readSnapshotFile,maxAgeMs: numeric('LINE_REALTIME_MAX_AGE_MS', 90000), maxDelay: numeric('LINE_MAX_DELAY_SECONDS', 1200), margin: numeric('LINE_MATCH_MARGIN_SECONDS', 180), maxSpread: numeric('LINE_MAX_SPREAD_SECONDS', 600), distanceTolerance: numeric('LINE_DISTANCE_TOLERANCE_METRES', 800), realtimeSampling });
    if (lineFeeds.size >= 64) lineFeeds.delete(lineFeeds.keys().next().value);
-   lineFeeds.set(id, {feed, directory});
-  }
-  return lineFeeds.get(id);
+   const entry={feed,directory};lineFeeds.set(key,entry);return entry;
+  })();
+  pendingLineFeeds.set(key,pending);
+  try{return await pending;}finally{if(pendingLineFeeds.get(key)===pending)pendingLineFeeds.delete(key);}
  }
- const aggregateRT = enabled.rt && enabled.selected ? createAggregateRT({
+ const aggregateRT = enabled.rt && enabled.selected && enabled.rtMode==='periodic' ? createAggregateRT({
   getPublishedInputs:()=>publishedInputs(lineDataDir,verifier), getLineFeed, now,
   vpIntervalMs:numeric('LINE_AGGREGATE_VP_INTERVAL_MS',60000), tuIntervalMs:numeric('LINE_AGGREGATE_TU_INTERVAL_MS',30000),
   vpBatch:numeric('LINE_AGGREGATE_VP_BATCH',1), tuBatch:numeric('LINE_AGGREGATE_TU_BATCH',1),
@@ -163,6 +171,16 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
   predictionsEnabled:enabled.predictions, vpEnabled:enabled.vp, tuEnabled:enabled.tu,
   batchedPositionsFor:enabled.batchedVp ? positionsFor : null
  }) : null;
+ const demandRT=enabled.rt&&enabled.selected&&enabled.rtMode==='demand'?createDemandRT({
+   getPublishedInputs:()=>publishedInputs(lineDataDir,verifier),getLineFeed,now,
+   fetchEstimates:(id,deadline)=>cached('estimations:'+id,'realtime',()=>upstream('estimations',{routePointAppId:id},undefined,deadline)),
+   fetchPositions:positionsFor,getBudgetStatus:()=>originBudget.status(),
+   token:process.env.LINE_RT_DEMAND_TOKEN||'',vpEnabled:enabled.vp,predictionsEnabled:enabled.predictions,
+   ttlMs:numeric('LINE_RT_DEMAND_TTL_MS',60000),maxAgeMs:Math.min(90000,numeric('LINE_REALTIME_MAX_AGE_MS',90000)),
+   queueExpiryMs:numeric('LINE_RT_DEMAND_QUEUE_EXPIRY_MS',20000),negativeMs:numeric('LINE_RT_DEMAND_NEGATIVE_MS',30000),
+   maxQueue:numeric('LINE_RT_DEMAND_MAX_QUEUE',128),requestRate:numeric('LINE_RT_DEMAND_REQUESTS_PER_MINUTE',120)
+ }) : null;
+ const rtService=aggregateRT??demandRT;
  const server = http.createServer(async(req,res)=>{
   const respond=(code,data)=>{res.writeHead(code,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify(data));};
   const u=new URL(req.url,'http://localhost');
@@ -174,14 +192,18 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    const expected=['incident','vehiclestatus/vehiclepositions'].includes(path)?'POST':'GET'; if(req.method!==expected)return respond(405,{error:'method_not_allowed'});
    if(u.search.length>4096)return respond(400,{error:'query_too_large'});
    let body=''; try {for await(const chunk of req){body+=chunk;if(Buffer.byteLength(body)>65536)return respond(413,{error:'body_too_large'});} if(expected==='POST') JSON.parse(body); } catch{return respond(400,{error:'invalid_json'});}
-   const key=JSON.stringify([expected,path,u.search,body]);
+   const key=path==='estimations'&&expected==='GET'&&[...u.searchParams].length===1&&uuid.test(u.searchParams.get('routePointAppId')||'')?'estimations:'+u.searchParams.get('routePointAppId'):JSON.stringify([expected,path,u.search,body]);
    try {const result=await cached(key,kind,async()=>{const url=new URL(path,baseUrl.endsWith('/')?baseUrl:baseUrl+'/');url.search=u.search;const response=await originFetch(url,{method:expected,headers:expected==='POST'?{'content-type':'application/json'}:{},body:expected==='POST'?body:undefined,signal:AbortSignal.timeout(timeout)});const data=await response.json();if(!response.ok){const err=Error('origin_http_error');err.status=response.status;err.data=data;err.retryAfter=response.headers?.get?.('retry-after');throw err;}return data;});res.setHeader('X-Cache-Status',result.meta.cache);res.setHeader('X-Received-At',result.meta.receivedAt);return respond(200,result.data);} catch(e){if(e.code==='origin_circuit_open'){res.setHeader('X-Origin-Budget','cooldown');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code});}if(e.status===429&&e.retryAfter)res.setHeader('Retry-After',e.retryAfter);if(e.code?.startsWith('origin_') && e.status===503 && e.code!=='origin_budget_exhausted' && e.code!=='origin_access_blocked'){res.setHeader('X-Origin-Budget','unavailable');return respond(503,{error:e.code});}if(e.code==='origin_access_blocked'){return respond(403,{error:e.code});}if(e.code==='origin_budget_exhausted'){res.setHeader('X-Origin-Budget','exhausted');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code,resetAt:e.resetAt});}if(e.status)return respond(e.status,e.data || {error:e.code || e.message});return respond(502,{error:'origin_unavailable'});}
   }
   // Preserve the generic line-feed URL used by existing clients.
   if (u.pathname.startsWith('/experimental/lines/')) u.pathname = u.pathname.replace('/experimental/lines/', '/gtfs/lines/');
+  if(u.pathname==='/realtime/interest'){
+   if(!demandRT)return respond(404,{error:'realtime_demand_disabled'});
+   return demandRT.serveInterest(req,res,respond);
+  }
   if (u.pathname === '/gtfs/aggregate/trip-updates' || u.pathname === '/gtfs/aggregate/vehicle-positions' || u.pathname === '/gtfs/aggregate/stop-predictions') {
-   if (!aggregateRT) return respond(404,{error:'aggregate_realtime_disabled'});
-   return aggregateRT.serve(req,res,u.pathname.split('/').at(-1),respond);
+   if (!rtService) return respond(404,{error:'aggregate_realtime_disabled'});
+   return rtService.serve(req,res,u.pathname.split('/').at(-1),respond);
   }
   if (u.pathname === '/gtfs/aggregate/status' || u.pathname === '/gtfs/aggregate/gtfs-static.zip') {
    return serveAggregateStatic(req, res, u.pathname, {lineDataDir, respond,verifier});
@@ -189,11 +211,11 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
   if(u.pathname==='/ready'){
    if(req.method!=='GET')return respond(405,{error:'method_not_allowed'});
    const local={liveness:'ok'},scheduler=getWorkerStatus(),budget=originBudget.status();
-   const realtime={enabled:!!aggregateRT};
+   const realtime={enabled:!!rtService};
    if(!enabled.aggregate)return respond(503,{local,scheduler,budget,realtime,static:{enabled:false,operational:false,reason:'aggregate_disabled'}});
    try{
     const v=await verifier.current();
-    if(aggregateRT&&v.operational)Object.assign(realtime,aggregateRT.status(v.generationId));
+    if(rtService&&v.operational)Object.assign(realtime,rtService.status(v.generationId));
     let progress=null;
     try{const states=JSON.parse(await readFile(path.join(lineDataDir,'.scheduler-status.json'),'utf8'));
       const dates=Object.values(states).map(x=>Date.parse(x.updatedAt)).filter(Number.isFinite);
@@ -235,6 +257,11 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    const match = u.pathname.match(/^\/gtfs\/lines\/([0-9a-f-]+)\/(gtfs-static\.zip|trip-updates|vehicle-positions|diagnostics)$/i);
    if (!match) return respond(404, {error:'not_found'});
    try {
+    if(enabled.rtMode==='demand'&&match[2]!=='gtfs-static.zip'){
+     if(!demandRT)return respond(404,{error:'realtime_demand_disabled'});
+     if(match[2]==='diagnostics')return respond(200,demandRT.status());
+     return demandRT.serve(req,res,match[2],respond,match[1]);
+    }
     const {feed, directory} = await getLineFeed(match[1]);
     if (match[2] !== 'gtfs-static.zip') return feed.serve(req, res, match[2]);
     const file = path.join(directory, 'gtfs-static.zip');
@@ -256,7 +283,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    const selected={},observations={};for(const [key,value] of vehicles){if(!sorted.includes(value.route))continue;(selected[value.route]??=[]).push(value.vehicle);observations[key]={lastReceivedAt:new Date(value.lastSeen).toISOString(),confirmedInResponse:present.has(key)&&result.meta.cache!=='stale'};}
    return respond(200,{data:selected,meta:{...result.meta,positionMeasuredAt:null,coverage:'unknown',filter:'local',vehicles:observations}});}
    const checked=validate(name,u.searchParams); if(!checked)return respond(404,{error:'not_found'}); const {spec,p}=checked;
-   const result=await cached(name+':'+JSON.stringify(p),spec[2],()=>upstream(spec[0],p)); return respond(200,result);
+   const result=await cached(name==='estimations'?'estimations:'+p.routePointAppId:name+':'+JSON.stringify(p),spec[2],()=>upstream(spec[0],p)); return respond(200,result);
   } catch(e) {if(e.message.startsWith('Invalid '))return respond(400,{error:e.message}); console.error('Origin request failed:',e.message);
    if (e.code==='origin_circuit_open') {res.setHeader('X-Origin-Budget','cooldown');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code});}
    if (e.code?.startsWith('origin_') && e.status===503 && e.code!=='origin_budget_exhausted' && e.code!=='origin_access_blocked') {res.setHeader('X-Origin-Budget','unavailable');return respond(503,{error:e.code});}
@@ -269,6 +296,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
  server.on('listening',()=>{originBudget.start?.().catch(()=>{});});
  server.on('close',()=>originBudget.close());
  if (aggregateRT) { server.on('listening',()=>aggregateRT.start()); server.on('close',()=>aggregateRT.stop()); }
+ if(demandRT)server.on('close',()=>demandRT.stop());
  return server;
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

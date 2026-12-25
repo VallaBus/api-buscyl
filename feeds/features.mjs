@@ -29,9 +29,12 @@ export function features(env=process.env) {
   const selected=hasSelection(env);
   const aggregate=flag('LINE_AGGREGATE_ENABLED',env,selected);
   const rt=selected&&flag('LINE_AGGREGATE_RT_ENABLED',env,selected)&&aggregate;
+  const rtMode=env.LINE_AGGREGATE_RT_MODE||'demand';
+  if(!['demand','periodic'].includes(rtMode))throw Error('Invalid LINE_AGGREGATE_RT_MODE');
   return {selected,updates:selected&&flag('LINE_UPDATES_ENABLED',env,selected),
-    aggregate,rt,vp:rt&&flag('LINE_AGGREGATE_VP_ENABLED',env,true),
-    tu:rt&&flag('LINE_AGGREGATE_TU_ENABLED',env,false),
-    predictions:rt&&flag('LINE_AGGREGATE_TU_ENABLED',env,false)&&flag('LINE_AGGREGATE_PREDICTIONS_ENABLED',env,false),
+    aggregate,rt,rtMode,vp:rt&&flag('LINE_AGGREGATE_VP_ENABLED',env,true),
+    tu:rt&&rtMode==='periodic'&&flag('LINE_AGGREGATE_TU_ENABLED',env,false),
+    predictions:rt&&flag('LINE_AGGREGATE_PREDICTIONS_ENABLED',env,rtMode==='demand')&&
+      (rtMode==='demand'||flag('LINE_AGGREGATE_TU_ENABLED',env,false)),
     batchedVp:flag('LINE_AGGREGATE_VP_BATCH_VARIANTS',env,true)};
 }

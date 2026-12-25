@@ -46,7 +46,7 @@ Consulta la [guía de configuración](docs/reference.md#configuración-del-acces
 | `/v1/gtfs/aggregate/gtfs-static.zip` | Horarios y recorridos en formato GTFS |
 | `/v1/gtfs/aggregate/vehicle-positions` | Posiciones disponibles en GTFS Realtime |
 
-Los archivos GTFS solo están disponibles tras configurar y generar los datos. Con una selección publicada se sirven por defecto las posiciones disponibles en GTFS Realtime. Las estimaciones por parada se consultan directamente mediante la API. Las actualizaciones de viajes agregadas son opcionales y parciales; no se garantiza cobertura ni asociación con un viaje.
+Los archivos GTFS solo están disponibles tras configurar y generar los datos. Con una selección publicada, el tiempo real funciona bajo demanda: una aplicación indica qué parada o línea interesa y obtiene la caché inmediatamente, con actualización asíncrona solo si hace falta. No se consulta el origen periódicamente cuando nadie solicita datos. Las lecturas GTFS-RT reutilizan los datos materializados; las posiciones sin asociación no identifican un viaje. La consulta directa por parada sigue disponible. Consulte [tiempo real bajo demanda](docs/realtime.md#tiempo-real-bajo-demanda).
 
 ## Documentación
 

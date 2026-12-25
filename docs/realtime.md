@@ -1,5 +1,23 @@
 # Tiempo real y correspondencia
 
+## Tiempo real bajo demanda
+
+El modo predeterminado para una selección de líneas publicada es `LINE_AGGREGATE_RT_MODE=demand`. No hay sondeo periódico. Una aplicación informa de una necesidad real de parada o mapa mediante `POST /v1/realtime/interest`, con JSON y los identificadores del GTFS estático publicado. Las consultas agregadas GET, comprobaciones de salud e importaciones programadas no deben generar señales de interés.
+
+- Predicciones: `{"version":1,"kind":"stop-predictions","routeId":"UUID-LINEA","stopIds":["UUID-PARADA"]}` (1–8 paradas de esa línea).
+- Posiciones: `{"version":1,"kind":"vehicle-positions","routeId":"UUID-LINEA"}`; `shapeIds` opcional (1–8 variantes de esa línea). No se consulta ETA al solicitar posiciones ni GPS al solicitar ETA.
+- `staticSha256` opcional en ambas solicitudes: SHA-256 esperado del ZIP importado. Un desacuerdo devuelve 409 sin consultas nuevas.
+- HTTP 200 con estado `fresh` o `unavailable`, 202 con `pending`; la respuesta no espera al origen. Puede incluir datos frescos parciales; contiene `generationId`, `staticSha256`, `coverage` (cobertura desconocida y claves solicitadas, pendientes, disponibles e indisponibles), y `predictions` o `positions` según el tipo. Las posiciones llevan `routeId`, `shapeId`, `vehicleId`, coordenadas, `receivedAt` y `ageSeconds`; ninguna expedición ni fecha de medición inventada. No se incluyen observaciones caducadas.
+- Cada parada se deduplica por su identificador de origen, incluso al consultarla para varias líneas. Una petición a caché vigente no consulta el origen. Las variantes GPS solicitadas se agrupan en lotes de hasta 16. Un resultado vacío se conserva el mismo TTL; no demuestra que no haya servicio.
+- Ajustes predeterminados: TTL60 s, edad máxima90 s, caducidad de cola20 s, espera tras fallo30 s, hasta128 claves pendientes, presupuesto global y concurrencia compartidos. Al vencer el TTL **no** se refresca automáticamente: solo tras otra petición explícita. Si se agota el presupuesto o hay un bloqueo/cooldown, no se reintenta automáticamente.
+- Las lecturas de `/v1/gtfs/aggregate/vehicle-positions` y `…/stop-predictions`, y GTFS-RT por línea, devuelven únicamente observaciones materializadas vigentes. Sin demanda ni datos, devuelven 503. `trip-updates` no afirma asociaciones desconocidas. La extensión JSON de predicciones no es GTFS-RT y no asigna viajes.
+- Desactivar todo RT con `LINE_AGGREGATE_RT_ENABLED=false`; posiciones o predicciones con sus indicadores individuales. El endpoint de interés es para un entorno privado; **nunca exponga el servicio públicamente sin control de acceso**. Opcionalmente configure `LINE_RT_DEMAND_TOKEN` como secreto Bearer del llamante, fuera del repositorio. La configuración de red y autorización es responsabilidad del operador.
+- Quien consume los GTFS debe enviar interés solo al haber una consulta real del usuario, no al importar GTFS-RT periódicamente, al precargar todas las paradas ni en procesos de fondo. Las lecturas puras de caché no consultan el origen.
+
+## Modo periódico (opt-in)
+
+Las siguientes explicaciones de muestreo e inferencia describen el modo opcional `LINE_AGGREGATE_RT_MODE=periodic`. No se aplican al modo bajo demanda.
+
 Las posiciones se publican sin asociarlas a una expedición cuando no existe evidencia de esa relación. El endpoint de posiciones consulta el lote de rutas y comparte la caché por ruta. No consulta estimaciones por parada. La hora de recepción no se presenta como hora GPS.
 
 Los datos de estimación se consultan por parada y se reutilizan mediante caché compartida. `/gtfs/lines/{UUID}/diagnostics` muestra el estado de cada parada, las estimaciones recibidas, candidatos, motivos de descarte y umbrales. Una respuesta vacía de TripUpdates indica que no se han publicado asociaciones verificadas. No acredita cobertura.

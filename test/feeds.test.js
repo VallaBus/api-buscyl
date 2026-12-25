@@ -62,7 +62,7 @@ test('multi-line generation, static and RT feeds, empty results and failures',as
     }
     throw Error(resource);
   };
-  const previous=process.env.LINE_DATA_DIR; process.env.LINE_DATA_DIR=directory;
+  const previous=process.env.LINE_DATA_DIR,previousMode=process.env.LINE_AGGREGATE_RT_MODE; process.env.LINE_DATA_DIR=directory;process.env.LINE_AGGREGATE_RT_MODE='periodic';
   const verifiedLinks=[1,2].map(n=>({date:today,routeId:id(10+n),operationalId:id(30+n),
     tripId:id(30+n)+'@'+today.replaceAll('-',''),evidence:'synthetic verified crosswalk'}));
   const app=createService({fetchFn,verifiedLinks,now:testNow,ttl:{static:0,schedule:0,realtime:0},staleMs:0});
@@ -70,9 +70,49 @@ test('multi-line generation, static and RT feeds, empty results and failures',as
   if(previous===undefined)delete process.env.LINE_DATA_DIR;else process.env.LINE_DATA_DIR=previous;
   const base='http://127.0.0.1:'+app.address().port;
   const env={PATH:process.env.PATH,HOME:process.env.HOME,LINE_DATA_DIR:directory,LINE_SOURCE_URL:base,
-    LINE_UPDATE_DAYS:'1',LINE_LIST_JSON:JSON.stringify(lines.map(l=>({lineId:l.iIdLinea,operatorId:'TEST'})))};
+    LINE_UPDATE_DAYS:'1',LINE_AGGREGATE_ENABLED:'true',LINE_LIST_JSON:JSON.stringify(lines.map(l=>({lineId:l.iIdLinea,operatorId:'TEST'})))};
   try{
     const generated=await run(['--once'],env);assert.equal(generated.code,0,generated.error);
+    // Exercise real ZIP/date validation under 100 simultaneous cold HTTP
+    // interests, not only the isolated mocked demand queue.
+    const saveEnv={...process.env};let demandManifestReads=0,demandOriginCalls=0,sourceReads=new Map();
+    Object.assign(process.env,{LINE_DATA_DIR:directory,LINE_LIST_JSON:env.LINE_LIST_JSON,
+      LINE_AGGREGATE_ENABLED:'true',LINE_AGGREGATE_RT_ENABLED:'true',LINE_AGGREGATE_RT_MODE:'demand'});
+    const demandApp=createService({now:testNow,fetchFn:async(...a)=>{demandOriginCalls++;return fetchFn(...a);},
+      readLineManifest:async(...a)=>{demandManifestReads++;return readFile(...a);},
+      readSnapshotFile:async(...a)=>{sourceReads.set(path.basename(a[0]),(sourceReads.get(path.basename(a[0]))||0)+1);return readFile(...a);}});
+    process.env.LINE_AGGREGATE_RT_ENABLED='false';
+    const disabledApp=createService({now:testNow,fetchFn:async()=>{demandOriginCalls++;throw Error('disabled must not call origin');}});
+    for(const k of Object.keys(process.env))if(!(k in saveEnv))delete process.env[k];Object.assign(process.env,saveEnv);
+    await new Promise(r=>demandApp.listen(0,'127.0.0.1',r));await new Promise(r=>disabledApp.listen(0,'127.0.0.1',r));
+    try{
+      const demandBase='http://127.0.0.1:'+demandApp.address().port, disabledBase='http://127.0.0.1:'+disabledApp.address().port;
+      const linePath='/v1/gtfs/lines/'+lines[0].iIdLinea+'/';
+      assert.equal((await fetch(disabledBase+linePath+'vehicle-positions')).status,404);
+      assert.equal((await fetch(disabledBase+linePath+'trip-updates')).status,404);
+      assert.equal((await fetch(disabledBase+linePath+'gtfs-static.zip')).status,200);
+      assert.equal(demandOriginCalls,0);
+      // Aggregate verifier resolves configuredIds dynamically; keep the same
+      // validated catalogue environment while exercising this test.
+      Object.assign(process.env,{LINE_DATA_DIR:directory,LINE_LIST_JSON:env.LINE_LIST_JSON});
+      const interest={version:1,kind:'stop-predictions',routeId:lines[0].iIdLinea,stopIds:[stops[0].iIdParada]};
+      const responses=await Promise.all(Array.from({length:100},()=>fetch(demandBase+'/v1/realtime/interest',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(interest)})));
+      assert.ok(responses.every(r=>[200,202].includes(r.status)));
+      for(const r of responses)await r.json();
+      // One demand queue dispatch after the debounce; no repeated physical fetch
+      // despite a hundred concurrent cold plan lookups.
+      await new Promise(r=>setTimeout(r,350));
+      assert.equal(demandOriginCalls,1);assert.equal(demandManifestReads,1);
+      assert.equal(sourceReads.get('gtfs-static.zip'),1);assert.equal(sourceReads.get(today+'.json'),1);
+      const pred=await fetch(demandBase+'/v1/gtfs/aggregate/stop-predictions');assert.equal(pred.status,200);
+      assert.equal((await fetch(demandBase+linePath+'vehicle-positions')).status,503);
+      assert.equal(demandOriginCalls,1);
+    }finally{
+      for(const k of Object.keys(process.env))if(!(k in saveEnv))delete process.env[k];Object.assign(process.env,saveEnv);
+      demandApp.closeAllConnections();disabledApp.closeAllConnections();
+      await Promise.all([new Promise(r=>demandApp.close(r)),new Promise(r=>disabledApp.close(r))]);
+    }
+
     for(const l of lines){
       const prefix=base+'/gtfs/lines/'+l.iIdLinea+'/';
       const alias=await fetch(prefix.replace('/gtfs/lines/','/experimental/lines/')+'gtfs-static.zip');assert.equal(alias.status,200);
@@ -169,5 +209,5 @@ test('multi-line generation, static and RT feeds, empty results and failures',as
     const failed=await run(['--once','--force'],env);assert.notEqual(failed.code,0);
     assert.equal(await readlink(pointer),before);
     assert.ok(JSON.parse(await readFile(path.join(directory,'.origin-cooldown.json'))).until>Date.now()/1000);
-  }finally{app.closeAllConnections();await new Promise(r=>app.close(r));await rm(directory,{recursive:true,force:true});}
+  }finally{if(previousMode===undefined)delete process.env.LINE_AGGREGATE_RT_MODE;else process.env.LINE_AGGREGATE_RT_MODE=previousMode;app.closeAllConnections();await new Promise(r=>app.close(r));await rm(directory,{recursive:true,force:true});}
 });
