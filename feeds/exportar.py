@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Export a single-day snapshot to a GTFS ZIP."""
-import argparse,csv,io,json,zipfile,datetime
+import argparse,csv,io,json,zipfile,datetime,unicodedata
 from zoneinfo import ZoneInfo
 
 def route_colors(value):
@@ -15,6 +15,16 @@ def route_colors(value):
  luminance = sum(weight * linear(channel) for weight, channel in zip((0.2126, 0.7152, 0.0722), channels))
  text_color = '000000' if (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) else 'FFFFFF'
  return f'{rgb:06X}', text_color
+
+def agency_name(operator):
+ # The official operator record may also carry a concession label in sName.
+ # Prefer the actual operator's legal name; keep agency_id unchanged.
+ for key in ('sOperator','sName','iIdOperator'):
+  value=operator.get(key)
+  if isinstance(value,str):
+   value=' '.join(value.split())
+   if value and not any(unicodedata.category(c).startswith('C') for c in value):return value
+ raise ValueError('Missing agency name')
 
 def tables(data):
  date=datetime.date.fromisoformat(data['date']); service=date.strftime('%Y%m%d'); files={}
@@ -35,7 +45,7 @@ def tables(data):
   rows.append([line['iIdLinea'],service,tid,rid])
   if rid not in shape_ids:
    shapes.extend([[rid,p['dLat'],p['dLong'],n] for n,p in enumerate(shape,1)]);shape_ids.add(rid)
- table('agency.txt',['agency_id','agency_name','agency_url','agency_timezone'],[[agency['iIdOperator'],agency['sName'],agency.get('sUrl') or 'https://www.jcyl.es','Europe/Madrid']])
+ table('agency.txt',['agency_id','agency_name','agency_url','agency_timezone'],[[agency['iIdOperator'],agency_name(agency),agency.get('sUrl') or 'https://www.jcyl.es','Europe/Madrid']])
  color, text_color = route_colors(line.get('iColor'))
  table('routes.txt',['route_id','agency_id','route_short_name','route_long_name','route_type','route_color','route_text_color'],[[line['iIdLinea'],agency['iIdOperator'],line['sCodigoPublico'],line['sDenominacion'],3,color,text_color]])
  table('stops.txt',['stop_id','stop_name','stop_lat','stop_lon'],[[s['iIdParada'],s['sDenominacion'],s['dLat'],s['dLong']] for s in stops])

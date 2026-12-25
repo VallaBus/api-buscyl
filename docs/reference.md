@@ -129,3 +129,29 @@ Al ofrecer una versión modificada del servicio por red, facilite a los usuarios
  hashes are kept in the data volume, not in the repository. Generation archives
  are unchanged. Metadata remains optional to consumers and does not change
  readiness or realtime behavior.
+
+### Agency display names and offline presentation-only updates
+
+Static exports keep the source operator identifier as `agency_id`, while
+`agency_name` prefers the actual official operator name (`sOperator`) over the
+concession label (`sName`). Missing names fall back to the source label and then
+the operator identifier; no route, trip, stop or service ID changes.
+
+To update agency display names in an already-generated seed without re-fetching
+schedules, use a previously retained official bulk operator catalogue and a new
+separate output directory:
+
+```sh
+python3 feeds/rebuild-agency-names.py \
+  --source-directory /path/to/old/seed \
+  --output-directory /path/to/new/seed \
+  --operators /path/to/retained/operators.json
+```
+
+This copies unchanged raw snapshots and their original receipt dates, assigns
+new immutable generation identifiers, changes only `agency_name`, validates each
+line using the normal validator, and builds the normal aggregate. It refuses to
+publish an output if any other GTFS table changes. The original seed is never
+modified. If stop metadata is enabled, rebuild it separately for the new aggregate
+SHA from retained source data before activation. Do not copy origin ledgers from
+seed directories; keep the deployment's persistent budget state.
