@@ -14,12 +14,18 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
 ZONE = ZoneInfo('Europe/Madrid')
+import line_selection
 
 
 def load_lines():
+    selected = line_selection.selection()
+    if selected is not None:
+        if not selected:return []
+        doc=line_selection.read_catalog(os.environ.get('LINE_DATA_DIR',str(ROOT.parent/'data/lines')),selected)
+        return [] if doc is None else doc['entries']
     explicit = os.environ.get('LINE_LIST_JSON')
     catalog_file = os.environ.get('LINE_CATALOG_FILE')
-    if explicit is not None:
+    if explicit and explicit.strip():
         value = json.loads(explicit)
     elif catalog_file:
         catalog = json.loads(Path(catalog_file).read_text(encoding='utf8'))
@@ -50,6 +56,16 @@ def save_state(path, state):
     os.replace(temporary, path)
 
 
+def save_durable_state(path, state):
+    temporary=path.with_suffix('.tmp')
+    with temporary.open('w',encoding='utf8') as f:
+        json.dump(state,f,separators=(',',':'));f.flush();os.fsync(f.fileno())
+    os.replace(temporary,path)
+    fd=os.open(str(path.parent),os.O_RDONLY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+
 def coverage(directory, lines, today, days):
     report = []
     for item in lines:
@@ -66,10 +82,15 @@ def coverage(directory, lines, today, days):
                                missingDates=missing, emptyDates=empty))
         except (OSError, ValueError, KeyError, TypeError):
             report.append(dict(lineId=lid, missingDates=[today.isoformat()], error='no_valid_manifest'))
-    save_state(directory / '.coverage.json', report)
-    for row in report:
-        if row.get('missingDates') or row.get('emptyDates'):
-            print('Coverage warning: ' + json.dumps(row), file=sys.stderr, flush=True)
+    outfile=directory/'.coverage.json'
+    try: previous=json.loads(outfile.read_text(encoding='utf8'))
+    except (OSError,ValueError):previous=None
+    if previous != report:
+        save_state(outfile,report)
+        incomplete=sum(bool(row.get('missingDates')) for row in report)
+        empty=sum(bool(row.get('emptyDates')) for row in report)
+        if incomplete or empty:
+            print(f'Coverage warnings: {incomplete} lines missing dates; {empty} lines have empty dates of {len(report)}',file=sys.stderr,flush=True)
 
 
 def main():
@@ -77,6 +98,7 @@ def main():
     parser.add_argument('--once', action='store_true')
     parser.add_argument('--force', action='store_true')
     args = parser.parse_args()
+    selected=line_selection.selection()
     lines = load_lines()
     directory = Path(os.environ.get('LINE_DATA_DIR', str(ROOT.parent / 'data/lines')))
     directory.mkdir(parents=True, exist_ok=True)
@@ -88,6 +110,8 @@ def main():
     state_file = directory / '.scheduler-state.json'
     retry_file = directory / '.scheduler-retries.json'
     status_file = directory / '.scheduler-status.json'
+    selection_status=directory/'.selection-status.json'
+    cursor_file=directory/'.selection-cursor.json'
     blocked_file = directory / '.origin-blocked.json'
     def read_state(path):
         return json.loads(path.read_text(encoding='utf8')) if path.exists() else {}
@@ -108,9 +132,33 @@ def main():
                     budget_until = dt.datetime.fromisoformat(budget['resetAt'].replace('Z', '+00:00')).timestamp()
                 except (KeyError, ValueError, TypeError):
                     raise ValueError('Invalid persisted origin budget reset')
+            if selected is not None and selected:
+                resolution=read_state(selection_status)
+                same=resolution.get('selection')==selected and resolution.get('date')==today
+                if not same and time.time()>=max(cooldown,budget_until) and not blocked_file.exists():
+                    # Persist attempt before network I/O; no retry on crash or origin failure today.
+                    resolution={'selection':selected,'date':today,'status':'attempted'}
+                    save_durable_state(selection_status,resolution)
+                    try:
+                        doc=line_selection.resolve(directory,selected,os.environ.get('LINE_SOURCE_URL','http://127.0.0.1:3102'))
+                        resolution.update(status='resolved',count=len(doc['entries']),receipts=doc['receipts'])
+                    except (OSError,ValueError,KeyError,TypeError,AttributeError):
+                        resolution.update(status='failed')
+                    save_durable_state(selection_status,resolution)
+                lines=load_lines()
+                if not lines or resolution.get('status')!='resolved' or resolution.get('date')!=today or resolution.get('selection')!=selected:
+                    if args.once:return 1
+                    time.sleep(60);continue
             if (args.once or now.hour >= hour) and time.time() >= max(cooldown, budget_until) and not blocked_file.exists():
                 attempted = 0
-                for item in lines:
+                # Rotate explicit selected catalog across capped/restarted days;
+                # legacy file/list behavior remains unchanged.
+                cursor=read_state(cursor_file) if selected is not None else {}
+                identity=[e['lineId'] for e in lines]
+                start_index=(cursor.get('next',0)%len(lines)) if lines and cursor.get('ids')==identity and isinstance(cursor.get('next'),int) else 0
+                for step in range(len(lines)):
+                    pos=(start_index+step)%len(lines)
+                    item=lines[pos]
                     lid = item['lineId']
                     if dt.datetime.now(ZONE).date().isoformat() != today and not args.once:
                         break
@@ -119,6 +167,7 @@ def main():
                     if attempted >= limit:
                         break
                     attempted += 1
+                    if selected is not None:save_durable_state(cursor_file,{'ids':identity,'next':(pos+1)%len(lines)})
                     cmd = [sys.executable, str(ROOT / 'generate-line.py'), '--line', lid,
                            '--start-date', today, '--days', str(days), '--output', str(directory),
                            '--workers', os.environ.get('LINE_GENERATION_WORKERS', '1')]

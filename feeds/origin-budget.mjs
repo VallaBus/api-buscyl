@@ -34,10 +34,10 @@ function integer(env, name, fallback) {
  return Number(env[name]);
 }
 function config(env) {
- const total=integer(env,'ORIGIN_DAILY_MAX_REQUESTS',null);
- const staticMax=integer(env,'ORIGIN_STATIC_DAILY_MAX_REQUESTS',null);
- const realtime=integer(env,'ORIGIN_REALTIME_DAILY_MAX_REQUESTS',null);
- const interval=integer(env,'ORIGIN_MIN_INTERVAL_MS',null);
+ const total=integer(env,'ORIGIN_DAILY_MAX_REQUESTS',5000);
+ const staticMax=integer(env,'ORIGIN_STATIC_DAILY_MAX_REQUESTS',Math.min(3000,Math.floor(total*0.6)));
+ const realtime=integer(env,'ORIGIN_REALTIME_DAILY_MAX_REQUESTS',Math.min(2000,total-Math.floor(total*0.6)));
+ const interval=integer(env,'ORIGIN_MIN_INTERVAL_MS',1000);
  const concurrency=integer(env,'ORIGIN_MAX_CONCURRENT',1);
  const failures=integer(env,'ORIGIN_FAILURE_THRESHOLD',3);
  const backoff=integer(env,'ORIGIN_FAILURE_BACKOFF_MS',30000);

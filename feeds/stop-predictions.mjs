@@ -1,10 +1,17 @@
 // Non-GTFS extension: source-confirmed stop arrivals without claiming a trip_id.
 // Keep the original receipt time; avoid silently turning estimated schedules into RT.
 export function makeStopPredictions(snapshot, estimates, checked) {
-  const valid = new Map();
+  const valid = new Map(), directions=new Map();
   for (const t of snapshot.trips) {
     const set = valid.get(t.trip.iIdLineaTrayecto) || new Set();
-    for (const a of t.arrivals) set.add(a.iIdParada);
+    const date=t.serviceDate || snapshot.date;
+    const tid=typeof date==='string' && typeof t.trip.iIdExpedicion==='string'? t.trip.iIdExpedicion+'@'+date.replaceAll('-',''):null;
+    const headsign=tid?checked.tripHeadsigns?.get(tid):null;
+    for (const a of t.arrivals) {
+      set.add(a.iIdParada);
+      const key=JSON.stringify([t.trip.iIdLineaTrayecto,a.iIdParada]);
+      const values=directions.get(key)||new Set();values.add(headsign||null);directions.set(key,values);
+    }
     valid.set(t.trip.iIdLineaTrayecto, set);
   }
   const routeId = snapshot.line.iIdLinea;
@@ -17,10 +24,12 @@ export function makeStopPredictions(snapshot, estimates, checked) {
         !Number.isFinite(arrival) || !Number.isFinite(received)) continue;
     const predictionId = e.iIdLineaTrayecto + ':' + e.iIdExpedicionOPR;
     const key = JSON.stringify([routeId, stopId, predictionId]);
+    const values=directions.get(JSON.stringify([e.iIdLineaTrayecto,e.iIdParada]));
+    const destination=values?.size===1?[...values][0]:null;
     const old = predictions.get(key);
     if (old && old.arrivalTime !== new Date(arrival).toISOString()) conflicts.add(key);
     else if (!old || Date.parse(old.receivedAt) < received) predictions.set(key,{
-      routeId, stopId, predictionId, arrivalTime:new Date(arrival).toISOString(),
+      routeId, stopId, predictionId, shapeId:e.iIdLineaTrayecto,...(destination?{destination}:{}), arrivalTime:new Date(arrival).toISOString(),
       receivedAt:new Date(received).toISOString()
     });
   }

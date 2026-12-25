@@ -33,13 +33,14 @@ export async function materialize(feed, kind) {
 }
 
 export function createAggregateRT({getPublishedInputs, getLineFeed, now=Date.now,
-  vpIntervalMs=5000, tuIntervalMs=30000, vpBatch=1, tuBatch=1, maxAgeMs=90000, predictionsEnabled=false, batchedPositionsFor=null}={}) {
+  vpIntervalMs=5000, tuIntervalMs=30000, vpBatch=1, tuBatch=1, maxAgeMs=90000, predictionsEnabled=false, batchedPositionsFor=null, vpEnabled=true, tuEnabled=true}={}) {
   if(!Number.isInteger(maxAgeMs)||maxAgeMs<1000||maxAgeMs>90000||
       !Number.isInteger(vpIntervalMs)||vpIntervalMs<5000||vpIntervalMs>90000||
       !Number.isInteger(tuIntervalMs)||tuIntervalMs<15000||tuIntervalMs>300000||
       !Number.isInteger(vpBatch)||vpBatch<1||vpBatch>4||!Number.isInteger(tuBatch)||tuBatch<1||tuBatch>2)
     throw Error('unsafe_aggregate_realtime_limits');
   const lanes=Object.fromEntries(kinds.map(kind=>[kind,{entries:new Map(), cursor:0, busy:false, timer:null}]));
+  const laneEnabled=kind=>kind==='vehicle-positions'?vpEnabled:tuEnabled;
   let enabled=false;
   function invalidateLine(lineId,feed) {
     feed?.invalidateAssociations?.();
@@ -63,7 +64,8 @@ export function createAggregateRT({getPublishedInputs, getLineFeed, now=Date.now
       } catch {invalidateLine(lineId);}
     }
     const ids=[...new Set(plans.flatMap(x=>x.plan.activeRoutes))];
-    if(ids.length>64) {lane.entries.clear();return false;}
+    if(ids.length>64) {lane.entries.clear();lane.reason='active_variant_scope_exceeds_limit';return false;}
+    lane.reason=null;
     const received=new Map();
     for(let i=0;i<ids.length;i+=16) {
       const chunk=ids.slice(i,i+16);
@@ -91,7 +93,7 @@ export function createAggregateRT({getPublishedInputs, getLineFeed, now=Date.now
     return true;
   }
   async function collect(kind) {
-    const lane=lanes[kind]; if(!lane||lane.busy) return false;
+    const lane=lanes[kind]; if(!lane||!laneEnabled(kind)||lane.busy) return false;
     lane.busy=true;
     try {
       const p=await getPublishedInputs();
@@ -118,6 +120,7 @@ export function createAggregateRT({getPublishedInputs, getLineFeed, now=Date.now
   function start() {
     if(enabled)return; enabled=true;
     for(const kind of kinds) {
+      if(!laneEnabled(kind))continue;
       const lane=lanes[kind];
       const loop=async()=>{if(!enabled)return;await collect(kind);if(enabled){lane.timer=setTimeout(loop,cfg(kind).interval);lane.timer.unref?.();}};
       // Deferred startup means server construction does not call the origin.
@@ -126,7 +129,7 @@ export function createAggregateRT({getPublishedInputs, getLineFeed, now=Date.now
   }
   function stop(){enabled=false;for(const lane of Object.values(lanes)){clearTimeout(lane.timer);lane.timer=null;}}
   async function snapshot(kind) {
-    const lane=lanes[kind]; if(!lane)return {status:404,body:{error:'unknown_rt_feed'}};
+    const lane=lanes[kind]; if(!lane||!laneEnabled(kind))return {status:404,body:{error:'rt_lane_disabled'}};
     const p=await getPublishedInputs();
     const inputs=p.expected.flatMap(lineId=>{
       const item=lane.entries.get(lineId);
@@ -145,6 +148,7 @@ export function createAggregateRT({getPublishedInputs, getLineFeed, now=Date.now
     const result=mergeRealtimeFeeds(safe,{requestedLineIds:p.expected,decode:b=>codec.decode(b),encode:f=>codec.encode(f).finish()});
     result.coverage=result.coverage||result.body.coverage;
     result.coverage.partial = result.coverage.available.length !== result.coverage.requested.length || inputs.some(x=>x.partial);
+    if(lane.reason)result.coverage.reason=lane.reason;
     result.coverage.sourceCoverage='unknown'; // actual upstream completeness isn't known
     result.coverage.oldestReceivedAt=inputs.length?new Date(Math.min(...inputs.map(x=>x.at))).toISOString():null;
     result.coverage.scheduleInactiveLines=inputs.filter(x=>x.observationType==='schedule-inactive').length;
@@ -152,7 +156,7 @@ export function createAggregateRT({getPublishedInputs, getLineFeed, now=Date.now
     return result;
   }
   async function snapshotPredictions() {
-    if(!predictionsEnabled)return {status:404,body:{error:'stop_predictions_disabled'}};
+    if(!predictionsEnabled||!tuEnabled)return {status:404,body:{error:'stop_predictions_disabled'}};
     const p=await getPublishedInputs(), at=now();
     const available=p.expected.flatMap(lineId=>{
       const item=lanes['trip-updates'].entries.get(lineId);
@@ -182,7 +186,7 @@ export function createAggregateRT({getPublishedInputs, getLineFeed, now=Date.now
     for(const kind of kinds){
       const entries=[...lanes[kind].entries.values()].filter(e=>e.generationId===generationId&&e.at<=t&&t-e.at<=maxAgeMs);
       const received=entries.filter(e=>e.observationType==='reception');
-      out[kind]={availableLines:entries.length,lastReceivedAt:received.length?new Date(Math.max(...received.map(e=>e.at))).toISOString():null,
+      out[kind]={enabled:laneEnabled(kind),reason:lanes[kind].reason||null,availableLines:entries.length,lastReceivedAt:received.length?new Date(Math.max(...received.map(e=>e.at))).toISOString():null,
         observationAgeMs:received.length?t-Math.max(...received.map(e=>e.at)):null};
     }
     return out;

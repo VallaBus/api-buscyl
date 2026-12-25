@@ -3,6 +3,8 @@ import {constants as fs} from 'node:fs';
 import {constants as buffers} from 'node:buffer';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { features, selection } from './features.mjs';
 
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const gen=/^[0-9a-f]{20}$/, lineGen=/^(?:\d{8}T\d{6}Z-[0-9a-f]{8}|colors-\d{8})$/, sha=/^[0-9a-f]{64}$/;
@@ -23,11 +25,21 @@ const day=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Madrid',year:'numeri
 const validDay=s=>typeof s==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(s)&&
   Number.isFinite(Date.parse(s+'T00:00:00Z'))&&new Date(s+'T00:00:00Z').toISOString().slice(0,10)===s;
 export async function configuredIds(){
-  const list=process.env.LINE_LIST_JSON!==undefined?JSON.parse(process.env.LINE_LIST_JSON):
+  const chosen=selection();
+  let list;
+  if(chosen!==null){
+    const dir=process.env.LINE_DATA_DIR || fileURLToPath(new URL('../data/lines/',import.meta.url));
+    const doc=(await smallJson(path.join(dir,'.resolved-selection.json'))).value;
+    if(doc?.version!==1||JSON.stringify(doc.selection)!==JSON.stringify(chosen)||doc.selectionKey!==hash(Buffer.from(JSON.stringify(chosen)))||!Array.isArray(doc.entries)||doc.entries.length>5000||
+      !doc.receipts?.lines||!doc.receipts?.operators||!Number.isFinite(Date.parse(doc.receipts.lines))||!Number.isFinite(Date.parse(doc.receipts.operators)))throw Error('invalid_resolved_catalogue');
+    list=doc.entries;
+    if(list.some(x=>typeof x?.operatorId!=='string'||!x.operatorId.trim()||typeof x?.shortName!=='string'||!x.shortName.trim()))throw Error('invalid_resolved_catalogue');
+  } else list=process.env.LINE_LIST_JSON?.trim()?JSON.parse(process.env.LINE_LIST_JSON):
     process.env.LINE_CATALOG_FILE?JSON.parse(await (await import('node:fs/promises')).readFile(process.env.LINE_CATALOG_FILE,'utf8')).entries:[];
   if(!Array.isArray(list))throw Error('invalid_line_configuration');
   const ids=list.map(x=>x.lineId).sort();
-  if(!ids.length||ids.some(id=>!uuid.test(id))||new Set(ids).size!==ids.length)throw Error('invalid_line_configuration');
+  if(!ids.length||ids.some(id=>!uuid.test(id))||new Set(ids).size!==ids.length||
+    (chosen!==null&&chosen!=='all'&&JSON.stringify(ids)!==JSON.stringify(chosen)))throw Error('invalid_line_configuration');
   return ids;
 }
 async function smallJson(file,optional=false){
@@ -121,7 +133,7 @@ export function aggregateSummary(v){
 }
 export async function serveAggregateStatic(req,res,pathname,{lineDataDir,respond,verifier}){
   if(req.method!=='GET')return respond(405,{error:'method_not_allowed'});
-  if(process.env.LINE_AGGREGATE_ENABLED!=='true')return respond(404,{error:'aggregate_disabled'});
+  if(!features().aggregate)return respond(404,{error:'aggregate_disabled'});
   try{
     const v=await (verifier??createAggregateVerifier({lineDataDir})).current();
     if(pathname.endsWith('/status'))return respond(200,aggregateSummary(v));

@@ -8,6 +8,8 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+import sys
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'feeds'))
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('scheduler', Path(__file__).resolve().parents[1] / 'feeds/line-scheduler.py')
@@ -73,6 +75,29 @@ class SchedulerTest(unittest.TestCase):
             lines = scheduler.load_lines()
         self.assertEqual(len(lines), 2)
         self.assertEqual(len({line['lineId'] for line in lines}), 2)
+
+    def test_explicit_selection_rotates_after_budget_exhaustion_across_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ids=[f'00000000-0000-4000-8000-{n:012d}' for n in (1,2,3)]
+            lines=[dict(lineId=x,operatorId='TEST',shortName=x) for x in ids]
+            stamp=dt.datetime.now(dt.timezone.utc).isoformat()
+            today=dt.datetime.now(scheduler.ZONE).date().isoformat()
+            root=Path(directory)
+            (root/'.resolved-selection.json').write_text(json.dumps(dict(version=1,selection='all',selectionKey=scheduler.line_selection.selection_key('all'),entries=lines,receipts=dict(lines=stamp,operators=stamp))))
+            (root/'.selection-status.json').write_text(json.dumps(dict(selection='all',date=today,status='resolved',count=3)))
+            env=dict(LINE_DATA_DIR=directory, LINE_SELECTION='all', LINE_MAX_PER_PASS='1')
+            calls=[]
+            def run(cmd, **kwargs):
+                calls.append(cmd[cmd.index('--line')+1])
+                return type('Result', (), dict(returncode=76))()
+            with patch.dict(os.environ,env,clear=True),patch.object(scheduler.subprocess,'run',side_effect=run),patch('sys.argv',['scheduler','--once']),contextlib.redirect_stderr(io.StringIO()):
+                # Simulate the cap resetting at midnight by supplying a persisted
+                # reset time in the past, not deleting or resetting origin counters.
+                for _ in range(3):
+                    self.assertEqual(scheduler.main(),1)
+                    (root/'.origin-budget-exhausted.json').write_text(json.dumps(dict(resetAt='2000-01-01T00:00:00Z')))
+            self.assertEqual(calls,ids)
+            self.assertEqual(json.loads((root/'.selection-cursor.json').read_text())['next'],0)
 
     def test_cooldown_stops_the_pass(self):
         with tempfile.TemporaryDirectory() as directory:

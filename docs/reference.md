@@ -12,7 +12,7 @@ El proyecto no está afiliado a la Junta de Castilla y León ni al proveedor de 
 - GTFS Realtime de posiciones de vehículos y actualizaciones de viajes, con muestreo y controles conservadores de asociación. No se garantiza cobertura completa, exactitud de las predicciones ni disponibilidad del origen. Una posición puede no tener una expedición identificada.
 - Persistencia local, comprobación SHA-256 del agregado, estados de disponibilidad y supervisión del planificador.
 
-No se inventan horarios, identificadores de viaje ni tiempos de medición GPS. La hora de recepción no equivale a la de medición. La inferencia funciona en modo de observación (`shadow`) por defecto; la publicación inferida, las exportaciones agregadas en tiempo real, las predicciones independientes y la reutilización experimental entre fechas son opciones explícitas, no capacidades de cobertura certificada.
+No se inventan horarios, identificadores de viaje ni tiempos de medición GPS. La hora de recepción no equivale a la de medición. La inferencia funciona en modo de observación (`shadow`) por defecto; la publicación inferida, las actualizaciones de viajes agregadas, las predicciones independientes y la reutilización experimental entre fechas son opciones explícitas, no capacidades de cobertura certificada.
 
 ## Inicio con Docker
 
@@ -24,32 +24,31 @@ docker compose up -d
 curl -fsS http://127.0.0.1:3102/v1/health
 ```
 
-Por defecto no se ejecuta la generación automática ni se habilitan los agregados. Sin presupuesto explícito, el servicio no realiza consultas al origen. El puerto se vincula a la interfaz local y los datos publicados se guardan en un volumen persistente. En un despliegue privado, retire la publicación de puertos y conecte el servicio únicamente a las redes de contenedores necesarias, con un proxy de salida autorizado si procede. La publicación del código fuente no requiere exponer la API públicamente. El estado de salud del proceso no acredita disponibilidad de horarios.
+Sin selección no se ejecutan trabajadores ni agregados. Las consultas directas funcionan con límites predeterminados finitos. Con selección se activa la generación diaria y el agregado de posiciones cuando hay una generación válida. El puerto se vincula a la interfaz local y los datos publicados se guardan en un volumen persistente. En un despliegue privado, retire la publicación de puertos y conecte el servicio únicamente a las redes de contenedores necesarias, con un proxy de salida autorizado si procede. La publicación del código fuente no requiere exponer la API públicamente. El estado de salud del proceso no acredita disponibilidad de horarios.
 
 ### Configuración del acceso
 
-- `ORIGIN_URL`: URL base del origen compatible. El origen predeterminado requiere `OUTBOUND_PROXY_URL` con un proxy SOCKS5 autorizado. La validación TLS se mantiene activa.
-- `ORIGIN_DAILY_MAX_REQUESTS`, `ORIGIN_STATIC_DAILY_MAX_REQUESTS`, `ORIGIN_REALTIME_DAILY_MAX_REQUESTS`, `ORIGIN_MIN_INTERVAL_MS`: configure límites globales y separados explícitamente, de acuerdo con el permiso y capacidad del origen. Vacío bloquea las consultas; cero es un presupuesto explícito. No se recomienda un límite universal. `ORIGIN_MAX_CONCURRENT=1` es un punto de partida conservador.
+- `ORIGIN_URL`: URL base del origen compatible. El acceso predeterminado es directo por HTTPS; `OUTBOUND_PROXY_URL` selecciona opcionalmente un proxy SOCKS5 autorizado. No hay fallback directo si el proxy falla ni reintentos para eludir un 401/403/429. La validación TLS se mantiene activa.
+- `ORIGIN_DAILY_MAX_REQUESTS`, `ORIGIN_STATIC_DAILY_MAX_REQUESTS`, `ORIGIN_REALTIME_DAILY_MAX_REQUESTS`, `ORIGIN_MIN_INTERVAL_MS`: límites por defecto de 5.000 consultas totales, 3.000 estáticas, 2.000 dinámicas por día y un segundo entre peticiones. Son valores conservadores del cliente, no cuotas oficiales; ajústelos según el acceso autorizado. Vacío aplica valores predeterminados; cero limita el presupuesto correspondiente. `ORIGIN_MAX_CONCURRENT=1` es un punto de partida conservador.
 - `STATIC_TTL_MS`, `SCHEDULE_TTL_MS`, `REALTIME_TTL_MS`, `STALE_MAX_MS`, `CACHE_MAX_ENTRIES` y `ORIGIN_TIMEOUT_MS`: límites de caché y transporte. Una respuesta anterior se identifica como `stale`, nunca como nueva.
 
 No incluya claves, direcciones privadas, contraseñas ni datos de cuentas en el repositorio. La limitación 429 activa una pausa compartida; 401/403 bloquean las consultas hasta revisión del operador. El presupuesto se mantiene a través de reinicios y se reinicia al cambiar el día en Europe/Madrid.
 
 ### Selección de líneas y exportación
 
-Prepare un archivo local `config/catalog.json` con identificadores de líneas y operadores autorizados. [Ejemplo sintético](../examples/catalog.synthetic.json): solamente documenta el formato, no es un catálogo utilizable contra el origen.
+Elija los UUID de las líneas consultando `/v1/lines`. En el archivo `.env`:
 
 ```dotenv
-LINE_CATALOG_FILE=/app/config/catalog.json
-LINE_UPDATES_ENABLED=false
-LINE_AGGREGATE_ENABLED=false
-LINE_AGGREGATE_RT_ENABLED=false
+LINE_SELECTION=["00000000-0000-4000-8000-000000000001"]
 ```
 
-También se admite `LINE_LIST_JSON` con una lista de objetos `lineId`, `operatorId` y `shortName`. Los identificadores de línea deben ser UUID únicos.
+El UUID mostrado es sintético; use identificadores reales. `LINE_SELECTION=all` es una selección explícita de todas las líneas; sin selección o con `[]` no hay trabajadores. El catálogo se resuelve mediante la caché local de líneas y operadores, se valida y persiste. Un error o una selección inválida no sustituye el catálogo previo por datos parciales.
 
-Después de configurar los permisos y el presupuesto, `LINE_UPDATES_ENABLED=true` habilita el planificador. La hora predeterminada es 03:00 de Europe/Madrid y el horizonte es de 31 días. El modo incremental reutiliza evidencia vigente y revisa listas de expediciones en rotación; los cambios distantes pueden tardar hasta su siguiente revisión. `LINE_STATIC_MODE=exact` fuerza la consulta exacta, con mayor consumo. La reutilización entre fechas queda deshabilitada por defecto. Consulte [eficiencia y presupuesto](static-efficiency.md) y [plantillas](templates.md).
+Se recomienda una selección pequeña. El modo `all` puede abarcar miles de líneas y la preparación completa puede superar ampliamente el presupuesto predeterminado. El planificador conserva el avance por línea y rota el punto de inicio entre días y presupuestos agotados. Los GTFS por línea pueden publicarse progresivamente; el agregado completo exige todas las líneas actualizadas satisfactoriamente en el mismo día y no se garantiza que toda la región pueda cubrirse con el presupuesto diario. El estado muestra cobertura conocida; nunca se presenta un agregado parcial como completo. Ajuste únicamente el presupuesto autorizado, no elimine el registro para reiniciar las cuotas.
 
-`LINE_AGGREGATE_ENABLED=true` habilita el ZIP consolidado cuando existe una generación compatible y verificada. Las líneas deben completar su actualización antes de sustituir el agregado anterior; las peticiones HTTP al archivo no regeneran horarios.
+Las opciones previas `LINE_CATALOG_FILE` y `LINE_LIST_JSON` siguen disponibles como alternativas, no simultáneamente con LINE_SELECTION. El horario predeterminado es 03:00 de Europe/Madrid y el horizonte es de 31 días. El modo incremental reutiliza evidencia vigente y revisa listas rotativamente. La reutilización entre fechas queda deshabilitada. Consulte [eficiencia y presupuesto](static-efficiency.md) y [plantillas](templates.md).
+
+Con selección se activa el planificador y el agregado estático, salvo `LINE_UPDATES_ENABLED=false` o `LINE_AGGREGATE_ENABLED=false`. Se sirven posiciones agregadas por lotes de variantes activas a intervalos de 60 segundos cuando existe un agregado válido; un alcance de más de 64 variantes activas se rechaza por seguridad, sin afirmar ausencia de vehículos. Desactive RT con `LINE_AGGREGATE_RT_ENABLED=false` o solo posiciones con `LINE_AGGREGATE_VP_ENABLED=false`. El carril de actualizaciones de viajes requiere `LINE_AGGREGATE_TU_ENABLED=true`, y la extensión JSON de predicciones `LINE_AGGREGATE_PREDICTIONS_ENABLED=true`. No se promete cobertura de estimaciones para toda la selección; las consultas directas de parada siguen disponibles bajo el presupuesto dinámico.
 
 ## API HTTP
 
@@ -81,7 +80,7 @@ Las rutas admiten el prefijo `/v1`. Las consultas siguientes utilizan GET; las r
 
 Un agregado verificado que cubre el día actual permanece utilizable aunque falle una actualización. Cuando caduca, `/v1/ready` devuelve 503; el ZIP se conserva como histórico e incluye `X-Aggregate-Status: expired`, `X-Aggregate-Date-From/To` y `X-Generation-Id`. Los consumidores deben comprobar estado y cobertura antes de importar. Una generación corrupta o ausente no se sirve. Véase [disponibilidad operativa](operational-availability.md).
 
-El RT agregado usa snapshots materializados y no dispara consultas al origen por cada lectura HTTP. Solo se habilita con `LINE_AGGREGATE_RT_ENABLED=true`, presupuesto aprobado, y validación de su comportamiento. Una respuesta vacía no demuestra ausencia de servicio. Una asociación incierta se descarta; las posiciones sin asociación no identifican un viaje. Los feeds no disponibles devuelven 503. Existe una extensión JSON opcional de predicciones independientes que **no forma parte de GTFS Realtime**. Consulte [tiempo real](realtime.md) para contratos, límites y modos.
+El RT agregado usa snapshots materializados y no dispara consultas al origen por cada lectura HTTP. Con selección se habilitan las posiciones agregadas de forma predeterminada; el carril de TripUpdates es opcional, con límites y validación de su comportamiento. Una respuesta vacía no demuestra ausencia de servicio. Una asociación incierta se descarta; las posiciones sin asociación no identifican un viaje. Los feeds no disponibles devuelven 503. Existe una extensión JSON opcional de predicciones independientes que **no forma parte de GTFS Realtime**. Consulte [tiempo real](realtime.md) para contratos, límites y modos.
 
 ## Desarrollo
 

@@ -7,9 +7,10 @@ import { createReadStream, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createSchedulerSupervisor, schedulerProcessGroup } from './feeds/scheduler-supervisor.mjs';
+import { features, selection } from './feeds/features.mjs';
 import { createOriginBudget } from './feeds/origin-budget.mjs';
 import { createLineFeed } from './feeds/line-feed.mjs';
-import { serveAggregateStatic, createAggregateVerifier, aggregateSummary } from './feeds/aggregate-serve.mjs';
+import { serveAggregateStatic, createAggregateVerifier, aggregateSummary, configuredIds } from './feeds/aggregate-serve.mjs';
 import { createAggregateRT, publishedInputs } from './feeds/aggregate-rt.mjs';
 
 const API_VERSION = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version;
@@ -25,6 +26,26 @@ const specs = {
 };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const numeric = (name, fallback) => { const v=process.env[name]; if(v===undefined)return fallback; if(!/^\d+$/.test(v) || !Number.isSafeInteger(Number(v))) throw Error(`Invalid ${name}`); return Number(v); };
+// Keep the complete body within the same ledger reservation; never follow
+// redirects (every origin attempt must be separately budgeted).
+export async function directFetch(url, options={}) {
+ const response=await fetch(url,{...options,redirect:'manual'});
+ const {status,ok,headers}=response;
+ if([401,403,429].includes(status)||(status>=300&&status<400)) {
+  // Preserve status so the ledger sees access denial/rate limit even if the
+  // error body is huge, invalid, or the peer closes the stream.
+  await response.body?.cancel().catch(()=>{});
+  return {status,ok,headers,json:async()=>({})};
+ }
+ const reader=response.body?.getReader(),chunks=[];let size=0;
+ try {
+  if(reader)while(true){const {done,value}=await reader.read();if(done)break;
+   size+=value.byteLength;if(size>20*1024*1024)throw Error('Origin response too large');chunks.push(Buffer.from(value));}
+ }catch(error){await reader?.cancel().catch(()=>{});throw error;}
+ finally{reader?.releaseLock();}
+ const body=Buffer.concat(chunks,size);
+ return {status,ok,headers,json:async()=>JSON.parse(body.toString('utf8'))};
+}
 export function proxyFetch(proxyUrl) {
  const parsed = new URL(proxyUrl);
  if (!['socks5h:', 'socks5:'].includes(parsed.protocol)) throw new Error('Unsupported proxy protocol');
@@ -34,6 +55,10 @@ export function proxyFetch(proxyUrl) {
   if (target.protocol !== 'https:') return reject(new Error('Origin must use HTTPS'));
   const request = https.request(target, {method:options.method, headers:options.headers, signal:options.signal, agent}, response => {
    const chunks=[]; let size=0;
+   if([401,403,429].includes(response.statusCode)) {
+    resolve({ok:false,status:response.statusCode,headers:{get:name=>response.headers[name.toLowerCase()]},json:async()=>({})});
+    response.on('error',()=>{});response.destroy();return;
+   }
    response.on('data', chunk => {size+=chunk.length; if(size>20*1024*1024) response.destroy(new Error('Origin response too large')); else chunks.push(chunk);});
    response.on('error',reject);
    response.on('end',()=>resolve({ok:response.statusCode>=200&&response.statusCode<300,status:response.statusCode,headers:{get:name=>response.headers[name.toLowerCase()]},json:async()=>JSON.parse(Buffer.concat(chunks).toString('utf8'))}));
@@ -41,11 +66,10 @@ export function proxyFetch(proxyUrl) {
   request.on('error',reject); if(options.body) request.write(options.body); request.end();
  });
 }
-export function createService({getWorkerStatus=()=>({enabled:process.env.LINE_UPDATES_ENABLED==='true',state:'not_started',running:false}),verifiedLinks, baseUrl=process.env.ORIGIN_URL || 'https://jcylits.gmv.com/mobileappgatewayserviceapi/api/', fetchFn=process.env.OUTBOUND_PROXY_URL ? proxyFetch(process.env.OUTBOUND_PROXY_URL) : fetch, timeout=numeric('ORIGIN_TIMEOUT_MS',10000), ttl={static:numeric('STATIC_TTL_MS',3600000),schedule:numeric('SCHEDULE_TTL_MS',300000),realtime:numeric('REALTIME_TTL_MS',15000)}, staleMs=numeric('STALE_MAX_MS',60000), vehicleRetentionMs=numeric('VEHICLE_RETENTION_MS',90000), maxEntries=numeric('CACHE_MAX_ENTRIES',500), now=()=>Date.now(), originBudget=createOriginBudget({directory:process.env.LINE_DATA_DIR || fileURLToPath(new URL('./data/lines/',import.meta.url))})}={}) {
+export function createService({getWorkerStatus=()=>({enabled:features().updates,state:'not_started',running:false}),verifiedLinks, baseUrl=process.env.ORIGIN_URL || 'https://jcylits.gmv.com/mobileappgatewayserviceapi/api/', fetchFn=process.env.OUTBOUND_PROXY_URL ? proxyFetch(process.env.OUTBOUND_PROXY_URL) : directFetch, timeout=numeric('ORIGIN_TIMEOUT_MS',10000), ttl={static:numeric('STATIC_TTL_MS',3600000),schedule:numeric('SCHEDULE_TTL_MS',300000),realtime:numeric('REALTIME_TTL_MS',15000)}, staleMs=numeric('STALE_MAX_MS',60000), vehicleRetentionMs=numeric('VEHICLE_RETENTION_MS',90000), maxEntries=numeric('CACHE_MAX_ENTRIES',500), now=()=>Date.now(), originBudget=createOriginBudget({directory:process.env.LINE_DATA_DIR || fileURLToPath(new URL('./data/lines/',import.meta.url))})}={}) {
+ const enabled=features();
  const entries=new Map(), inflight=new Map(), vehicles=new Map();
  async function originFetch(url, options) {
-  if (new URL(url).hostname === 'jcylits.gmv.com' && fetchFn === fetch && !process.env.OUTBOUND_PROXY_URL)
-   throw Error('origin_proxy_required');
   const response = await originBudget.fetch(url, options, fetchFn);
   const data = response.status === 429 ? {} : response.ok ? await response.json() : await response.json().catch(() => ({}));
   return {ok:response.ok, status:response.status, headers:response.headers, json:async()=>data};
@@ -131,13 +155,13 @@ export function createService({getWorkerStatus=()=>({enabled:process.env.LINE_UP
   }
   return lineFeeds.get(id);
  }
- const aggregateRT = process.env.LINE_AGGREGATE_ENABLED === 'true' && process.env.LINE_AGGREGATE_RT_ENABLED === 'true' ? createAggregateRT({
+ const aggregateRT = enabled.rt && enabled.selected ? createAggregateRT({
   getPublishedInputs:()=>publishedInputs(lineDataDir,verifier), getLineFeed, now,
-  vpIntervalMs:numeric('LINE_AGGREGATE_VP_INTERVAL_MS',5000), tuIntervalMs:numeric('LINE_AGGREGATE_TU_INTERVAL_MS',30000),
+  vpIntervalMs:numeric('LINE_AGGREGATE_VP_INTERVAL_MS',60000), tuIntervalMs:numeric('LINE_AGGREGATE_TU_INTERVAL_MS',30000),
   vpBatch:numeric('LINE_AGGREGATE_VP_BATCH',1), tuBatch:numeric('LINE_AGGREGATE_TU_BATCH',1),
   maxAgeMs:Math.min(90000,numeric('LINE_REALTIME_MAX_AGE_MS',90000)),
-  predictionsEnabled:process.env.LINE_AGGREGATE_PREDICTIONS_ENABLED === 'true',
-  batchedPositionsFor:process.env.LINE_AGGREGATE_VP_BATCH_VARIANTS === 'true' ? positionsFor : null
+  predictionsEnabled:enabled.predictions, vpEnabled:enabled.vp, tuEnabled:enabled.tu,
+  batchedPositionsFor:enabled.batchedVp ? positionsFor : null
  }) : null;
  const server = http.createServer(async(req,res)=>{
   const respond=(code,data)=>{res.writeHead(code,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify(data));};
@@ -166,7 +190,7 @@ export function createService({getWorkerStatus=()=>({enabled:process.env.LINE_UP
    if(req.method!=='GET')return respond(405,{error:'method_not_allowed'});
    const local={liveness:'ok'},scheduler=getWorkerStatus(),budget=originBudget.status();
    const realtime={enabled:!!aggregateRT};
-   if(process.env.LINE_AGGREGATE_ENABLED!=='true')return respond(503,{local,scheduler,budget,realtime,static:{enabled:false,operational:false,reason:'aggregate_disabled'}});
+   if(!enabled.aggregate)return respond(503,{local,scheduler,budget,realtime,static:{enabled:false,operational:false,reason:'aggregate_disabled'}});
    try{
     const v=await verifier.current();
     if(aggregateRT&&v.operational)Object.assign(realtime,aggregateRT.status(v.generationId));
@@ -186,11 +210,24 @@ export function createService({getWorkerStatus=()=>({enabled:process.env.LINE_UP
      try { return JSON.parse(await readFile(path.join(lineDataDir, name), 'utf8')); }
      catch (error) { if (error.code === 'ENOENT') return null; throw error; }
     };
-    const [lines, coverage, cooldown, blocked] = await Promise.all([
+    const [lines, coverage, cooldown, blocked, selectionState] = await Promise.all([
      optional('.scheduler-status.json'), optional('.coverage.json'),
-     optional('.origin-cooldown.json'), optional('.origin-blocked.json')]);
-    return respond(200, {version:API_VERSION, schedulerEnabled:process.env.LINE_UPDATES_ENABLED === 'true', lines:lines || {}, coverage:coverage || [],
-     cooldownUntil:cooldown?.until || null, accessBlocked:Boolean(blocked) || originBudget.status().blocked, originBudget:originBudget.status()});
+     optional('.origin-cooldown.json'), optional('.origin-blocked.json'),optional('.selection-status.json')]);
+    const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Madrid',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(now()));
+    let chosen=null,invalidSelection=false;
+    try{chosen=selection();}catch{invalidSelection=true;}
+    let ids=null;
+    try{ids=await configuredIds();}catch{}
+    const allowed=new Set(ids||[]), known=Array.isArray(coverage)?coverage.filter(x=>allowed.has(x.lineId)):[];
+    const currentLines=Object.fromEntries(Object.entries(lines||{}).filter(([id])=>allowed.has(id)));
+    const currentSelection=!invalidSelection&&chosen!==null&&JSON.stringify(selectionState?.selection)===JSON.stringify(chosen)?selectionState:null;
+    const updated=Object.values(currentLines).filter(x=>x?.date===today&&x?.status==='published').length;
+    const ready=known.filter(x=>x.dateFrom<=today&&x.dateTo>=today&&!x.missingDates?.includes(today)).length;
+    const expired=known.filter(x=>x.dateTo&&x.dateTo<today).length;
+    const expected=ids?.length??(Array.isArray(chosen)?chosen.length:chosen==='all'||invalidSelection?null:0);
+    return respond(200, {version:API_VERSION, schedulerEnabled:enabled.updates, lines:currentLines, coverage:known,
+     progress:{expected,ready,expired,unknown:expected===null?null:Math.max(0,expected-ready-expired),updatedToday:updated,remainingToday:expected===null?null:Math.max(0,expected-updated)},
+     cooldownUntil:cooldown?.until || null, accessBlocked:Boolean(blocked)||originBudget.status().blocked, selection:currentSelection, selectionInvalid:invalidSelection, originBudget:originBudget.status()});
    } catch { return respond(503, {error:'status_unavailable'}); }
   }
   if (u.pathname.startsWith('/gtfs/lines/')) {
@@ -236,10 +273,10 @@ export function createService({getWorkerStatus=()=>({enabled:process.env.LINE_UP
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
  const port=numeric('PORT',3102);
- const supervisor=createSchedulerSupervisor({enabled:process.env.LINE_UPDATES_ENABLED==='true',
+ const supervisor=createSchedulerSupervisor({enabled:features().updates,
    group:schedulerProcessGroup,
    spawn:()=>spawn('python3',[fileURLToPath(new URL('./feeds/line-scheduler.py',import.meta.url))],{
-    detached:true,stdio:'inherit',env:{...process.env,LINE_SOURCE_URL:process.env.LINE_SOURCE_URL||`http://127.0.0.1:${port}`}})});
+    detached:true,stdio:'inherit',env:{...process.env,LINE_AGGREGATE_ENABLED:String(features().aggregate),LINE_SOURCE_URL:process.env.LINE_SOURCE_URL||`http://127.0.0.1:${port}`}})});
  const server=createService({getWorkerStatus:supervisor.status});
  server.listen(port,process.env.HOST||'0.0.0.0',()=>{console.log(`Listening on ${port}`);supervisor.start();});
  let closing=false;

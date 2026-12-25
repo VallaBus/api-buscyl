@@ -213,10 +213,10 @@ export function validateStatic(snapshot, zipOrIndex) {
   const sourceStops = new Map(snapshot.stops.map(s => [s.iIdParada, s.iIdParada]));
   const format = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Madrid', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23' });
   const serviceDay = Date.parse(`${snapshot.date}T00:00:00Z`);
-  const tripIds = new Set();
+  const tripIds = new Set(), tripHeadsigns=new Map();
   for (const entry of snapshot.trips) {
     const id = `${entry.trip.iIdExpedicion}@${snapshot.date.replaceAll('-', '')}`, trip = trips.get(id);
-    if (!trip || trip.shape_id !== entry.trip.iIdLineaTrayecto || trip.service_id !== snapshot.date.replaceAll('-', '')) throw new Error(`GTFS trip mismatch: ${id}`);
+    if (!trip || trip.route_id !== snapshot.line.iIdLinea || trip.shape_id !== entry.trip.iIdLineaTrayecto || trip.service_id !== snapshot.date.replaceAll('-', '')) throw new Error(`GTFS trip mismatch: ${id}`);
     const sequences = new Set();
     for (const arrival of entry.arrivals) {
       if (!Number.isInteger(arrival.iOrden) || arrival.iOrden < 0 || sequences.has(arrival.iOrden)) throw new Error(`Invalid stop sequence: ${id}`);
@@ -229,8 +229,9 @@ export function validateStatic(snapshot, zipOrIndex) {
       if (row.arrival_time !== actual) throw new Error(`GTFS time mismatch: ${id}`);
     }
     tripIds.add(id);
+    if(typeof trip.trip_headsign==='string' && trip.trip_headsign.trim())tripHeadsigns.set(id,trip.trip_headsign.trim());
   }
-  return { tripIds, stopCodes: sourceStops };
+  return { tripIds, stopCodes: sourceStops, tripHeadsigns };
 }
 // Snapshots may store a shared variant shape once. Reuse it only after
 // validateStatic has checked every trip's exact static shape_id.
@@ -370,7 +371,7 @@ export function createLineFeed({ cached, upstream, positionsFor, now, snapshotDi
     }
     const snapshot = {...currentDay.snapshot,
       trips:days.flatMap(day => day.snapshot.trips.map(t => ({...t, serviceDate:day.snapshot.date})))};
-    const checked = {stopCodes:new Map(days.flatMap(day => [...day.checked.stopCodes]))};
+    const checked = {stopCodes:new Map(days.flatMap(day => [...day.checked.stopCodes])),tripHeadsigns:new Map(days.flatMap(day=>[...day.checked.tripHeadsigns]))};
     return { date, snapshot, checked, generation:currentDay.generation };
   }
   async function refresh() {

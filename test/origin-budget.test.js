@@ -74,7 +74,7 @@ test('transport errors count, breaker persists, corrupted ledger and missing con
   try {await assert.rejects(corrupt.fetch(url('estimations'),{},fetch),code('origin_ledger_invalid'));}
   finally {corrupt.close();await delay();}
   const missing=createOriginBudget({env:{},directory});
-  try {await assert.rejects(missing.fetch(url('estimations'),{},fetch),code('origin_budget_unconfigured'));}
+  try {await assert.rejects(missing.fetch(url('estimations'),{},fetch),code('origin_ledger_invalid'));}
   finally {missing.close();}
   assert.equal(calls,2);
  } finally {b.close();await rm(directory,{recursive:true,force:true});}
@@ -207,4 +207,12 @@ test('forced scheduler cannot bypass an exhausted persistent origin ledger',asyn
   const marker=JSON.parse(await readFile(path.join(directory,'.origin-budget-exhausted.json'),'utf8'));
   assert.ok(marker.resetAt);
  } finally {if(app)await stop();await rm(directory,{recursive:true,force:true});}
+});
+
+test('default budget is finite and blank uses defaults; explicit zero and invalid retained',async()=>{
+ const directory=await mkdtemp(path.join(tmpdir(),'budget-defaults-'));
+ const budget=createOriginBudget({env:{ORIGIN_DAILY_MAX_REQUESTS:''},directory, now:()=>0});
+ try{assert.deepEqual(budget.status().limits,{total:5000,static:3000,realtime:2000});assert.equal(budget.status().configured,true);}
+ finally{budget.close();await rm(directory,{recursive:true,force:true});}
+ assert.throws(()=>createOriginBudget({env:{ORIGIN_MIN_INTERVAL_MS:'bad'},directory}),/Invalid/);
 });

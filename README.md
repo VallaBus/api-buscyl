@@ -21,7 +21,19 @@ La API estará disponible en `http://localhost:3102`. Puedes comprobar que el se
 curl http://localhost:3102/v1/health
 ```
 
-Por defecto, las consultas al origen y la generación automática están desactivadas. Para obtener datos, configura el acceso autorizado y los límites de consultas en `.env`. Si quieres exportar GTFS, añade tu catálogo de líneas en `config/catalog.json` y habilita la generación. Consulta la [guía de configuración](docs/reference.md#configuración-del-acceso).
+Puedes consultar la API directamente, sin configurar un proxy. Respeta las condiciones del proveedor y los límites de consultas. Sin una selección de líneas no se ejecuta ningún trabajador en segundo plano.
+
+### Seleccionar líneas para GTFS
+
+La única configuración necesaria para activar la actualización y exportación automática es elegir las líneas en `.env`. Consulta `/v1/lines` para encontrar sus UUID; por ejemplo, busca las líneas metropolitanas de Valladolid y copia los identificadores que te interesen:
+
+```dotenv
+LINE_SELECTION=["00000000-0000-4000-8000-000000000001"]
+```
+
+El UUID anterior es sintético; sustitúyelo por los identificadores reales. También se admite `LINE_SELECTION=all` para procesar todas las líneas explícitamente. Esta opción puede tardar mucho, dado el presupuesto diario; no garantiza un agregado completo diario y puede necesitar una preparación prolongada. Recomendamos empezar por una selección acotada.
+
+Consulta la [guía de configuración](docs/reference.md#configuración-del-acceso) para límites, proxy opcional y otras opciones.
 
 ## Cómo usarla
 
@@ -34,7 +46,7 @@ Por defecto, las consultas al origen y la generación automática están desacti
 | `/v1/gtfs/aggregate/gtfs-static.zip` | Horarios y recorridos en formato GTFS |
 | `/v1/gtfs/aggregate/vehicle-positions` | Posiciones disponibles en GTFS Realtime |
 
-Los archivos GTFS solo están disponibles tras configurar y generar los datos. El tiempo real es opcional y su cobertura depende del origen.
+Los archivos GTFS solo están disponibles tras configurar y generar los datos. Con una selección publicada se sirven por defecto las posiciones disponibles en GTFS Realtime. Las estimaciones por parada se consultan directamente mediante la API. Las actualizaciones de viajes agregadas son opcionales y parciales; no se garantiza cobertura ni asociación con un viaje.
 
 ## Documentación
 

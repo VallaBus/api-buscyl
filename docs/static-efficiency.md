@@ -45,15 +45,14 @@ before switching the aggregate.
 
 ## Origin budget
 
-Set all four variables explicitly before permitting origin traffic.
+Review these four variables before permitting origin traffic. Finite conservative defaults apply when omitted.
 
 - `ORIGIN_DAILY_MAX_REQUESTS`
 - `ORIGIN_STATIC_DAILY_MAX_REQUESTS`
 - `ORIGIN_REALTIME_DAILY_MAX_REQUESTS`
 - `ORIGIN_MIN_INTERVAL_MS`
 
-No production quota is supplied by default. Missing configuration fails
-closed. The static class includes timetable requests. Realtime includes
+Conservative defaults are 5,000 combined, 3,000 static and 2,000 realtime requests per Madrid day (not a provider quota), one request per second and concurrency 1. Explicit zero restricts the corresponding budget; omitted or empty variables use defaults. The static class includes timetable requests. Realtime includes
 positions, estimations and incidents. Classification uses the endpoint.
 Static traffic cannot consume the unused realtime allocation. The combined
 cap and both class caps apply. Cache hits and coalesced requests consume no
@@ -75,7 +74,7 @@ changes. A local exhaustion response is HTTP 503 with
 until reset, including under force. Transport circuit cooldown is also
 local HTTP 503. Origin 429 honors Retry-After and persists a shared cooldown.
 Origin 401 or 403 blocks subsequent transport until operator review.
-The authorized proxy remains required.
+An authorized proxy is optional; when configured there is no fallback to direct access after failure.
 
 The status endpoint exposes the reference day, counts, limits, remaining
 capacity and cooldown. An unconfigured or unavailable authority is reported

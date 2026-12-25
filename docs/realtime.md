@@ -34,7 +34,7 @@ La inferencia consulta por defecto como máximo cuatro paradas por variante con 
 
 ### Optional independent stop predictions (non-GTFS extension)
 
-When both aggregate realtime and `LINE_AGGREGATE_PREDICTIONS_ENABLED=true`
+When aggregate realtime, `LINE_AGGREGATE_TU_ENABLED=true` and `LINE_AGGREGATE_PREDICTIONS_ENABLED=true`
 are enabled, `GET /v1/gtfs/aggregate/stop-predictions` returns JSON with
 `version: 1`, `generationId`, `coverage`, and `predictions`. Each prediction
 has the static GTFS `routeId` and `stopId`, an opaque source `predictionId`
@@ -43,6 +43,7 @@ has the static GTFS `routeId` and `stopId`, an opaque source `predictionId`
 Only observations marked real by the source, with known static route/stop
 and fresh reception, are included; past arrivals are removed. A prediction
 does not identify a static scheduled trip or a particular GPS vehicle.
+The optional `shapeId` is the exact source variant identity, while `destination`, when present, is the uniquely agreed validated static headsign for that variant and stop across the service dates considered. Neither establishes trip identity.
 The same existing bounded TripUpdates collector materializes the cache; a
 read never requests more data from the origin. Coverage is sampling-based:
 absence is not proof of no service. The endpoint returns 503 when no fresh
@@ -54,5 +55,5 @@ It groups up to 16 active variants in each shared cached positions request,
 up to four sequential requests per cycle at a minimum 30-second interval.
 No variant requests are made for inactive scheduled service. Above 64 active
 variants the collector fails closed; failed chunks cause affected lines to be
-omitted, not silently reported as empty. This option is disabled by default.
+omitted, not silently reported as empty. This option is enabled by default for a configured line selection.
 TripUpdates and stop-prediction estimation budgets remain unchanged.
