@@ -1,0 +1,102 @@
+# Referencia de configuración y API
+
+Servicio independiente y no oficial de caché para datos de transporte de Castilla y León. Expone consultas de topología, horarios y estimaciones y permite generar archivos GTFS estáticos y feeds GTFS Realtime para un catálogo configurable de líneas.
+
+El proyecto no está afiliado a la Junta de Castilla y León ni al proveedor de datos. El acceso al origen y la reutilización de sus datos deben estar autorizados conforme a las condiciones aplicables. No se distribuyen datos, catálogos reales, credenciales ni datos de explotación con el código.
+
+## Características
+
+- API HTTP de consulta con caché, recepción identificable, límites de concurrencia, presupuesto persistente de peticiones y espera compartida ante limitación.
+- Generación incremental de GTFS estático por línea y agregado consolidado opcional, con validación y publicación atómica.
+- Posibilidad de programar la actualización de horarios una vez al día. Ante errores se conserva la última generación válida.
+- GTFS Realtime de posiciones de vehículos y actualizaciones de viajes, con muestreo y controles conservadores de asociación. No se garantiza cobertura completa, exactitud de las predicciones ni disponibilidad del origen. Una posición puede no tener una expedición identificada.
+- Persistencia local, comprobación SHA-256 del agregado, estados de disponibilidad y supervisión del planificador.
+
+No se inventan horarios, identificadores de viaje ni tiempos de medición GPS. La hora de recepción no equivale a la de medición. La inferencia funciona en modo de observación (`shadow`) por defecto; la publicación inferida, las exportaciones agregadas en tiempo real, las predicciones independientes y la reutilización experimental entre fechas son opciones explícitas, no capacidades de cobertura certificada.
+
+## Inicio con Docker
+
+Requisitos: Docker y Docker Compose. Copie `.env.example` a `.env` y mantenga fuera del repositorio toda configuración local. Desde la raíz:
+
+```sh
+docker compose build
+docker compose up -d
+curl -fsS http://127.0.0.1:3102/v1/health
+```
+
+Por defecto no se ejecuta la generación automática ni se habilitan los agregados. Sin presupuesto explícito, el servicio no realiza consultas al origen. El puerto se vincula a la interfaz local y los datos publicados se guardan en un volumen persistente. En un despliegue privado, retire la publicación de puertos y conecte el servicio únicamente a las redes de contenedores necesarias, con un proxy de salida autorizado si procede. La publicación del código fuente no requiere exponer la API públicamente. El estado de salud del proceso no acredita disponibilidad de horarios.
+
+### Configuración del acceso
+
+- `ORIGIN_URL`: URL base del origen compatible. El origen predeterminado requiere `OUTBOUND_PROXY_URL` con un proxy SOCKS5 autorizado. La validación TLS se mantiene activa.
+- `ORIGIN_DAILY_MAX_REQUESTS`, `ORIGIN_STATIC_DAILY_MAX_REQUESTS`, `ORIGIN_REALTIME_DAILY_MAX_REQUESTS`, `ORIGIN_MIN_INTERVAL_MS`: configure límites globales y separados explícitamente, de acuerdo con el permiso y capacidad del origen. Vacío bloquea las consultas; cero es un presupuesto explícito. No se recomienda un límite universal. `ORIGIN_MAX_CONCURRENT=1` es un punto de partida conservador.
+- `STATIC_TTL_MS`, `SCHEDULE_TTL_MS`, `REALTIME_TTL_MS`, `STALE_MAX_MS`, `CACHE_MAX_ENTRIES` y `ORIGIN_TIMEOUT_MS`: límites de caché y transporte. Una respuesta anterior se identifica como `stale`, nunca como nueva.
+
+No incluya claves, direcciones privadas, contraseñas ni datos de cuentas en el repositorio. La limitación 429 activa una pausa compartida; 401/403 bloquean las consultas hasta revisión del operador. El presupuesto se mantiene a través de reinicios y se reinicia al cambiar el día en Europe/Madrid.
+
+### Selección de líneas y exportación
+
+Prepare un archivo local `config/catalog.json` con identificadores de líneas y operadores autorizados. [Ejemplo sintético](../examples/catalog.synthetic.json): solamente documenta el formato, no es un catálogo utilizable contra el origen.
+
+```dotenv
+LINE_CATALOG_FILE=/app/config/catalog.json
+LINE_UPDATES_ENABLED=false
+LINE_AGGREGATE_ENABLED=false
+LINE_AGGREGATE_RT_ENABLED=false
+```
+
+También se admite `LINE_LIST_JSON` con una lista de objetos `lineId`, `operatorId` y `shortName`. Los identificadores de línea deben ser UUID únicos.
+
+Después de configurar los permisos y el presupuesto, `LINE_UPDATES_ENABLED=true` habilita el planificador. La hora predeterminada es 03:00 de Europe/Madrid y el horizonte es de 31 días. El modo incremental reutiliza evidencia vigente y revisa listas de expediciones en rotación; los cambios distantes pueden tardar hasta su siguiente revisión. `LINE_STATIC_MODE=exact` fuerza la consulta exacta, con mayor consumo. La reutilización entre fechas queda deshabilitada por defecto. Consulte [eficiencia y presupuesto](static-efficiency.md) y [plantillas](templates.md).
+
+`LINE_AGGREGATE_ENABLED=true` habilita el ZIP consolidado cuando existe una generación compatible y verificada. Las líneas deben completar su actualización antes de sustituir el agregado anterior; las peticiones HTTP al archivo no regeneran horarios.
+
+## API HTTP
+
+Las rutas admiten el prefijo `/v1`. Las consultas siguientes utilizan GET; las respuestas normalizadas contienen `data` y `meta` (incluyendo recepción y estado de caché).
+
+| Ruta | Parámetros / función |
+| --- | --- |
+| `/v1/health` | Disponibilidad del proceso |
+| `/v1/ready` | Agregado verificado y cobertura de hoy |
+| `/v1/lines`, `/v1/routes`, `/v1/stops`, `/v1/routeStops` | Topología |
+| `/v1/operators`, `/v1/provinces`, `/v1/municipalities`, `/v1/version` | Catálogo y versión de topología |
+| `/v1/geometry` | `routeAppId` |
+| `/v1/trips` | `organizationAppId`, `routeAppId`, `date` |
+| `/v1/arrivals` | `organizationAppId`, `serviceJourneyAppId`, `date` |
+| `/v1/estimations` | `routePointAppId` |
+| `/v1/positions` | `routeIds` (UUID separados por comas, máx. 50) |
+| `/v1/gtfs/status` | Planificador, cobertura y estado conocido |
+| `/v1/gtfs/lines/{UUID}/gtfs-static.zip` | ZIP por línea |
+| `/v1/gtfs/lines/{UUID}/trip-updates`, `…/vehicle-positions` | GTFS Realtime (protobuf) por línea |
+| `/v1/gtfs/lines/{UUID}/diagnostics` | Diagnósticos |
+| `/v1/gtfs/aggregate/gtfs-static.zip` | ZIP consolidado |
+| `/v1/gtfs/aggregate/status` | Cobertura y generación del agregado |
+| `/v1/gtfs/aggregate/trip-updates`, `…/vehicle-positions` | GTFS Realtime agregado, opcional |
+| `/v1/gtfs/aggregate/stop-predictions` | Extensión JSON opcional, predicciones independientes sin identificar un viaje; no es GTFS-RT ni garantiza cobertura |
+
+`date` usa YYYY-MM-DD. La interfaz compatible bajo `/mobileappgatewayserviceapi/api/` conserva los cuerpos del origen y añade `X-Cache-Status` y `X-Received-At`. Expone las rutas de topología, cartografía, horarios, estimaciones, posiciones e incidencias compatibles; posiciones e incidencias usan POST JSON de consulta.
+
+### Disponibilidad y tiempo real
+
+Un agregado verificado que cubre el día actual permanece utilizable aunque falle una actualización. Cuando caduca, `/v1/ready` devuelve 503; el ZIP se conserva como histórico e incluye `X-Aggregate-Status: expired`, `X-Aggregate-Date-From/To` y `X-Generation-Id`. Los consumidores deben comprobar estado y cobertura antes de importar. Una generación corrupta o ausente no se sirve. Véase [disponibilidad operativa](operational-availability.md).
+
+El RT agregado usa snapshots materializados y no dispara consultas al origen por cada lectura HTTP. Solo se habilita con `LINE_AGGREGATE_RT_ENABLED=true`, presupuesto aprobado, y validación de su comportamiento. Una respuesta vacía no demuestra ausencia de servicio. Una asociación incierta se descarta; las posiciones sin asociación no identifican un viaje. Los feeds no disponibles devuelven 503. Existe una extensión JSON opcional de predicciones independientes que **no forma parte de GTFS Realtime**. Consulte [tiempo real](realtime.md) para contratos, límites y modos.
+
+## Desarrollo
+
+Node.js 24 LTS (24.22.3 o posterior dentro de la versión 24), Python 3 con zoneinfo, y sistema POSIX.
+
+```sh
+npm ci
+npm test
+npm start
+```
+
+Las pruebas usan datos sintéticos, un servidor local y transporte simulado; no necesitan acceder al origen. Los archivos de datos publicados, capturas, resultados de pruebas de campo y archivos de configuración real quedan fuera del repositorio. Dirija las pruebas a un origen simulado.
+
+## Licencia
+
+El código de este proyecto se distribuye bajo [GNU Affero General Public License, versión 3, únicamente (AGPL-3.0-only)](../LICENSE). Véase [DEPENDENCIES.md](../DEPENDENCIES.md) para dependencias de terceros. Los datos del proveedor, los servicios externos y sus marcas tienen sus propias condiciones; no se relicencian ni se conceden permisos sobre ellos mediante esta licencia.
+
+Al ofrecer una versión modificada del servicio por red, facilite a los usuarios el acceso al código fuente correspondiente conforme a la sección 13 de la AGPL.
