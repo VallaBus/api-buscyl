@@ -15,15 +15,27 @@ PK = {
     'calendar.txt': ('service_id',),
     'shapes.txt': ('shape_id', 'shape_pt_sequence'),
 }
+FEED_INFO = 'feed_info.txt'
+FEED_INFO_HEADER = ('feed_publisher_name', 'feed_publisher_url', 'feed_lang', 'feed_start_date', 'feed_end_date', 'feed_version', 'feed_contact_url')
+PROJECT_URL = 'https://github.com/VallaBus/api-buscyl'
 REQUIRED = {'agency.txt', 'routes.txt', 'stops.txt', 'trips.txt', 'stop_times.txt'}
 
 class AggregateError(ValueError):
     pass
 
+def feed_info_row(first, last, tables):
+    """Publisher and covered ISO dates, with or without service.
+
+    The version identifies the content: `tables` maps each file name to its text.
+    """
+    version = hashlib.sha256(json.dumps(sorted(tables.items())).encode()).hexdigest()[:12]
+    return ('API Buscyl (no oficial)', PROJECT_URL, 'es', first.replace('-', ''), last.replace('-', ''), version, PROJECT_URL + '/issues')
+
 def _read_one(line_id: str, archive_path: str):
     tables, headers = {}, {}
     with zipfile.ZipFile(archive_path) as zf:
-        names = {n for n in zf.namelist() if not n.endswith('/')}
+        # Describes one line only: the aggregate writes its own.
+        names = {n for n in zf.namelist() if not n.endswith('/')} - {FEED_INFO}
         missing = REQUIRED - names
         if missing: raise AggregateError(f'{line_id}: missing required tables {sorted(missing)}')
         unknown = names - set(PK)
@@ -86,20 +98,27 @@ def _merge(snapshots: dict[str, str], expected_line_ids: list[str]):
         raise AggregateError('foreign_key_failure: trips without stop_times')
     return merged, headers, dict(duplicate_counts)
 
-def build_generation(snapshots: dict[str, str], expected_line_ids: list[str], output_dir: str, inputs=None, before_publish=None):
+def build_generation(snapshots: dict[str, str], expected_line_ids: list[str], output_dir: str, inputs=None, before_publish=None, feed_info=True):
     """Validate all lines, write immutable content generation, then atomically swap pointer.
 
     `snapshots` must be a mapping of configured line ID to local, completed ZIP path.
     Any exception leaves the current pointer and existing generation untouched.
     """
     merged, headers, duplicate_counts = _merge(snapshots, expected_line_ids)
+    def text(name):
+        stream = io.StringIO(newline='')
+        writer = csv.writer(stream, lineterminator='\n'); writer.writerow(headers[name])
+        for key in sorted(merged[name]): writer.writerow(merged[name][key])
+        return stream.getvalue()
+    tables = {name: text(name) for name in headers}
+    if feed_info and inputs and inputs.get('dateFrom') and inputs.get('dateTo'):
+        headers[FEED_INFO] = FEED_INFO_HEADER
+        merged[FEED_INFO][()] = feed_info_row(inputs['dateFrom'], inputs['dateTo'], tables)
+        tables[FEED_INFO] = text(FEED_INFO)
     memory = io.BytesIO()
     with zipfile.ZipFile(memory, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for name, header in sorted(headers.items()):
-            stream = io.StringIO(newline='')
-            writer = csv.writer(stream, lineterminator='\n'); writer.writerow(header)
-            for key in sorted(merged[name]): writer.writerow(merged[name][key])
-            zf.writestr(zipfile.ZipInfo(name), stream.getvalue().encode('utf-8'), compress_type=zipfile.ZIP_DEFLATED)
+        for name, content in sorted(tables.items()):
+            zf.writestr(zipfile.ZipInfo(name), content.encode('utf-8'), compress_type=zipfile.ZIP_DEFLATED)
     payload = memory.getvalue()
     generation_id = hashlib.sha256(payload + json.dumps(inputs, sort_keys=True).encode()).hexdigest()[:20]
     root = Path(output_dir); generations = root / 'generations'; generations.mkdir(parents=True, exist_ok=True)

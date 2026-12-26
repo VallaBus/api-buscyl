@@ -7,7 +7,7 @@ rebuilds the normal aggregate. Never downloads data or writes the input seed.
 import argparse,csv,datetime as dt,hashlib,io,json,os,re,shutil,subprocess,sys,tempfile,uuid,zipfile
 from pathlib import Path
 from exportar import agency_name
-from gtfs_static import build_generation
+from gtfs_static import FEED_INFO,build_generation
 
 ROOT=Path(__file__).resolve().parent
 GEN=re.compile(r'^[a-f0-9]{20}$')
@@ -62,6 +62,10 @@ def prove(source,target,names):
                 old={r['agency_id']:r for r in csv.DictReader(io.StringIO(converted_agency(a.read(name),names).decode('utf-8')))}
                 new={r['agency_id']:r for r in csv.DictReader(io.StringIO(b.read(name).decode('utf-8-sig')))}
                 if old!=new:raise ValueError('Agency values beyond intended names changed')
+            elif name==FEED_INFO:
+                # The version follows the content, so new names change it.
+                old,new=[[{**r,'feed_version':None} for r in csv.DictReader(io.StringIO(z.read(name).decode('utf-8-sig')))] for z in (a,b)]
+                if old!=new:raise ValueError('Unexpected GTFS table change: '+name)
             elif a.read(name)!=b.read(name):raise ValueError('Unexpected GTFS table change: '+name)
 
 def build(source,output,operators,validate=True):
@@ -99,7 +103,8 @@ def build(source,output,operators,validate=True):
             newlines[lid]=gid;archives[lid]=str(new_line_zip)
             line_reports[lid]={'oldGeneration':oldlines[lid],'generationId':gid,'oldSha256':sha(old_line_zip),'sha256':sha(new_line_zip)}
         inputs={**oldmanifest['inputs'],'lineGenerations':newlines}
-        aggregate=build_generation(archives,sorted(ids),str(output/'aggregate'),inputs=inputs)
+        with zipfile.ZipFile(oldzip) as z:has_info=FEED_INFO in z.namelist()
+        aggregate=build_generation(archives,sorted(ids),str(output/'aggregate'),inputs=inputs,feed_info=has_info)
         newzip=Path(aggregate['path']);prove(oldzip,newzip,names)
         if aggregate['tables']!=oldmanifest['tables']:raise ValueError('Aggregate row counts changed')
         report={'oldGeneration':oldgid,'oldSha256':oldmanifest['sha256'],'generationId':aggregate['generationId'],'sha256':sha(newzip),'tables':aggregate['tables'],'lines':line_reports}
