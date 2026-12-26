@@ -9,6 +9,9 @@ import {createService} from '../src.js';
 const line='00000000-0000-4000-8000-000000000001',generation='20261224T120000Z-12345678';
 const bytes='synthetic-zip',digest=createHash('sha256').update(bytes).digest('hex');
 
+// No ledger on disk: nothing here may reach the origin.
+const idleBudget={fetch:async()=>{throw Error('no origin in this test');},status:()=>({configured:false}),close(){}};
+
 async function withService(settings,run){
  const directory=await mkdtemp(path.join(tmpdir(),'http-')),previous={...process.env};
  const aggregate=path.join(directory,'aggregate'),published=path.join(aggregate,'generations','12345678901234567890');
@@ -22,7 +25,7 @@ async function withService(settings,run){
  await writeFile(path.join(lineDirectory,'manifest.json'),JSON.stringify({lineId:line,routeIds:['00000000-0000-4000-8000-000000000002']}));
  await symlink(path.join('generations',generation),path.join(directory,line,'current'));
  Object.assign(process.env,{LINE_DATA_DIR:directory,LINE_LIST_JSON:JSON.stringify([{lineId:line}]),LINE_AGGREGATE_ENABLED:'true',LINE_AGGREGATE_RT_ENABLED:'false',...settings});
- const server=createService({now:()=>Date.parse('2026-12-24T12:00:00Z'),fetchFn:async()=>{throw Error('no origin in this test');}});
+ const server=createService({now:()=>Date.parse('2026-12-24T12:00:00Z'),originBudget:idleBudget});
  try{
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
   await run(`http://127.0.0.1:${server.address().port}`);
