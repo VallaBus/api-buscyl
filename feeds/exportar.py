@@ -26,6 +26,19 @@ def agency_name(operator):
    if value and not any(unicodedata.category(c).startswith('C') for c in value):return value
  raise ValueError('Missing agency name')
 
+def service_seconds(instants, date, zone):
+ """GTFS seconds of each instant on its service day.
+
+ GTFS counts from noon minus 12 h. Trips crossing a clock change therefore use
+ the offset at noon, which keeps their real duration; others keep local time.
+ Keep in step with validateStatic in line-feed.mjs.
+ """
+ offsets=[t.astimezone(zone).utcoffset() for t in instants]
+ if len(set(offsets))>1:
+  offsets=[datetime.datetime.combine(date,datetime.time(12),zone).utcoffset()]*len(instants)
+ midnight=datetime.datetime.combine(date,datetime.time(),datetime.timezone.utc)
+ return [(t+offset-midnight)//datetime.timedelta(seconds=1) for t,offset in zip(instants,offsets)]
+
 def tables(data):
  date=datetime.date.fromisoformat(data['date']); service=date.strftime('%Y%m%d'); files={}
  def table(name,cols,rows):
@@ -37,9 +50,10 @@ def tables(data):
   t=x['trip']; tid=t['iIdExpedicion']; rid=t['iIdLineaTrayecto']; shape=x['shape']; arrivals=x['arrivals']
   if tid in trip_ids or not shape or not arrivals:raise ValueError('duplicate or empty trip data')
   trip_ids.add(tid); last=-1
-  for a in sorted(arrivals,key=lambda a:a['iOrden']):
+  ordered=sorted(arrivals,key=lambda a:a['iOrden'])
+  instants=[datetime.datetime.fromisoformat(a['dtHora'].replace('Z','+00:00')).astimezone(datetime.timezone.utc) for a in ordered]
+  for a,seconds in zip(ordered,service_seconds(instants,date,zone)):
    if a['iIdParada'] not in stop_ids:raise ValueError('unknown stop')
-   dt=datetime.datetime.fromisoformat(a['dtHora'].replace('Z','+00:00')).astimezone(zone); seconds=(dt.date()-date).days*86400+dt.hour*3600+dt.minute*60+dt.second
    if seconds<0 or seconds<last:raise ValueError('nonmonotonic or previous-day time')
    last=seconds;h,rem=divmod(seconds,3600);m,s=divmod(rem,60); clock=f'{h:02}:{m:02}:{s:02}';times.append([tid,clock,clock,a['iIdParada'],a['iOrden']+1])
   rows.append([line['iIdLinea'],service,tid,rid])

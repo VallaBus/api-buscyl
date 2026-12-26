@@ -220,19 +220,33 @@ export function validateStatic(snapshot, zipOrIndex) {
   const sourceStops = new Map(snapshot.stops.map(s => [s.iIdParada, s.iIdParada]));
   const format = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Madrid', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23' });
   const serviceDay = Date.parse(`${snapshot.date}T00:00:00Z`);
+  const offsets = new Map(); // Offsets only change on a quarter hour.
+  const offsetAt = at => {
+    const quarter = Math.floor(at / 900000);
+    if (offsets.has(quarter)) return offsets.get(quarter);
+    const p = Object.fromEntries(format.formatToParts(new Date(at)).map(x => [x.type, x.value]));
+    const offset = Date.parse(`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}Z`) - Math.floor(at / 1000) * 1000;
+    offsets.set(quarter, offset);
+    return offset;
+  };
+  // 11:00 UTC is always after any clock change of that date, like local noon.
+  const noonOffset = offsetAt(Date.parse(`${snapshot.date}T11:00:00Z`));
   const tripIds = new Set(), tripHeadsigns=new Map();
   for (const entry of snapshot.trips) {
     const id = `${entry.trip.iIdExpedicion}@${snapshot.date.replaceAll('-', '')}`, trip = trips.get(id);
     if (!trip || trip.route_id !== snapshot.line.iIdLinea || trip.shape_id !== entry.trip.iIdLineaTrayecto || trip.service_id !== snapshot.date.replaceAll('-', '')) throw new Error(`GTFS trip mismatch: ${id}`);
     const sequences = new Set();
+    // GTFS counts from noon minus 12 h: a trip crossing a clock change uses the
+    // offset at noon. Keep in step with service_seconds in exportar.py.
+    const crossesChange = new Set(entry.arrivals.map(a => offsetAt(Date.parse(a.dtHora)))).size > 1;
     for (const arrival of entry.arrivals) {
       if (!Number.isInteger(arrival.iOrden) || arrival.iOrden < 0 || sequences.has(arrival.iOrden)) throw new Error(`Invalid stop sequence: ${id}`);
       sequences.add(arrival.iOrden);
       const row = times.get(`${id}:${Number(arrival.iOrden) + 1}`), code = sourceStops.get(arrival.iIdParada);
       if (!row || row.stop_id !== code || !stops.has(code)) throw new Error(`GTFS stop mismatch: ${id}`);
-      const parts = Object.fromEntries(format.formatToParts(new Date(arrival.dtHora)).filter(p => p.type !== 'literal').map(p => [p.type, p.value]));
-      const days = Math.round((Date.parse(`${parts.year}-${parts.month}-${parts.day}T00:00:00Z`) - serviceDay) / 86400000);
-      const actual = `${String(Number(parts.hour) + days * 24).padStart(2, '0')}:${parts.minute}:${parts.second}`;
+      const at = Date.parse(arrival.dtHora);
+      const seconds = Math.floor((at + (crossesChange ? noonOffset : offsetAt(at)) - serviceDay) / 1000);
+      const actual = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
       if (row.arrival_time !== actual) throw new Error(`GTFS time mismatch: ${id}`);
     }
     tripIds.add(id);
