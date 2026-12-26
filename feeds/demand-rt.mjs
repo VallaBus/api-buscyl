@@ -82,8 +82,17 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
     if(Number.isFinite(b.cooldownUntil)&&b.cooldownUntil>t)return 'origin_cooldown';
     if(b.configured===false)return 'origin_budget_unconfigured';
     if(b.available===false)return 'origin_budget_unavailable';
-    if(b.remaining?.total===0||b.remaining?.realtime===0||b.limits?.total===0||b.limits?.realtime===0)return 'origin_budget_exhausted';
+    if(b.remaining?.total===0||b.remaining?.realtime===0||b.limits?.total===0||b.limits?.realtime===0)return b.mode==='rate'?'origin_rate_limited':'origin_budget_exhausted';
     return null;
+  }
+  const throttled=code=>['origin_cooldown','origin_budget_exhausted','origin_rate_limited','origin_auxiliary_rate_limited','origin_auxiliary_priority','origin_auxiliary_budget_exhausted'].includes(code);
+  function auxError(){const b=getBudgetStatus();if((b.auxiliary?.remaining??0)>0)return null;
+    return b.mode==='rate'?(b.rate?.auxiliary?.normalBusy?'origin_auxiliary_priority':'origin_auxiliary_rate_limited'):'origin_auxiliary_budget_exhausted';}
+  function throttleMetadata(code){
+    const b=getBudgetStatus();if(b.mode!=='rate')return {};
+    const value=code==='origin_auxiliary_priority'?null:code==='origin_auxiliary_rate_limited'?b.rate?.auxiliaryNextAvailableAt:
+      code==='origin_rate_limited'?b.rate?.nextAvailableAt:null;
+    return typeof value==='string'?{retryAt:value}:{};
   }
   async function planFor(p,request){
     if(!p.expected.includes(request.routeId))return null;
@@ -144,10 +153,12 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
         const p=await current().catch(()=>null);
         if(!p)break;
         const blocked=budgetError();
-        if(blocked){for(const [k] of pending)failure(k);pending.clear();break;}
-        const first=pending.values().next().value;if(!first)break;
-        // FIFO kind; one ETA stop per transport, or at most 16 pending GPS shapes.
-        const group=[...pending.values()].filter(j=>j.kind===first.kind).slice(0,first.kind===GPS?16:1);
+        if(blocked){for(const [k] of pending)failure(k,blocked);pending.clear();break;}
+        const rateMode=getBudgetStatus().mode==='rate',all=[...pending.values()];
+        // In rate mode ordinary stop/GPS demand always precedes a queued
+        // auxiliary. Legacy daily mode retains its original FIFO behavior.
+        const first=(rateMode?all.find(j=>j.admissionClass!=='auxiliary'):null)??all[0];if(!first)break;
+        const group=all.filter(j=>j.kind===first.kind&&(!rateMode||first.admissionClass==='auxiliary'||j.admissionClass!=='auxiliary')).slice(0,first.kind===GPS?16:1);
         const active=[];
         for(const j of group){
           if(j.expiry<=now()){pending.delete(j.key);counters.expired++;continue;}
@@ -167,7 +178,12 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
           pending.delete(j.key);counters.expired++;return false;
         });
         if(!dispatch.length)continue;
-        if(budgetError()){for(const j of dispatch){failure(j.key);pending.delete(j.key);}continue;}
+        const denied=budgetError();if(denied){for(const j of dispatch){failure(j.key,denied);pending.delete(j.key);}continue;}
+        // A normal request may have arrived while local scope validation was
+        // awaiting; let it dispatch first before freezing auxiliary evidence.
+        if(rateMode&&dispatch.every(j=>j.admissionClass==='auxiliary')&&[...pending.values()].some(j=>j.admissionClass!=='auxiliary'))continue;
+        if(dispatch.every(j=>j.admissionClass==='auxiliary')){const deniedAux=auxError();if(deniedAux){for(const j of dispatch){failure(j.key,deniedAux);pending.delete(j.key);}continue;}}
+
         try{
           let result;
           const deadline=Math.min(...dispatch.map(j=>j.expiry));
@@ -226,7 +242,7 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
               linker.observe(p,route,plan,samples);
             }catch{linker.invalidate(route,true);}}
           }
-        }catch(error){for(const j of dispatch)failure(j.key,error?.code==='origin_auxiliary_budget_exhausted'?'origin_auxiliary_budget_exhausted':'source_error');}
+        }catch(error){for(const j of dispatch)failure(j.key,throttled(error?.code)?error.code:'source_error');}
         finally{for(const j of dispatch)if(pending.get(j.key)===j)pending.delete(j.key);}
       }
     }finally{busy=false;schedule();}
@@ -255,7 +271,7 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
       }
       if(queued){observations.push({...base,status:'pending',reason:'queued'});continue;}
       const prior=matching?attempts.get(k):null;
-      const auxReason=r.admissionClass==='auxiliary'&&(getBudgetStatus().auxiliary?.remaining??0)<=0?'origin_auxiliary_budget_exhausted':null;
+      const auxReason=r.admissionClass==='auxiliary'?auxError():null;
       const reason=budgetError()||auxReason||(prior?.next>now()?prior.reason:null)||(entry?'cache_expired':'cache_miss');
       observations.push({...base,status:'unavailable',reason});
     }
@@ -292,7 +308,7 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
     const pendingIds=[],availableIds=[],unavailableIds=[],rows=[];let queueFull=false;
     const active=new Set(plan.active);
     const blocked=budgetError();
-    const auxBlocked=r.admissionClass==='auxiliary'&&(getBudgetStatus().auxiliary?.remaining??0)<=0;
+    const auxBlocked=r.admissionClass==='auxiliary'?auxError():null;
     pruneAttempts();
     for(const id of requested){
       if(!active.has(id)){unavailableIds.push(id);continue;}
@@ -315,9 +331,9 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
     const body={version:1,kind:r.kind,routeId:r.routeId,status,generationId:p.generationId,staticSha256:p.staticSha256,coverage,
       ...(r.kind===ETA?{predictions:rows}:{positions:uniquePositions([...materialized.values()].filter(x=>x.kind===GPS&&ageOk(x)).flatMap(x=>x.rows)).filter(x=>x.routeId===r.routeId&&requested.includes(x.shapeId)&&active.has(x.shapeId)).map(x=>({...x,ageSeconds:Math.floor((now()-Date.parse(x.receivedAt))/1000)}))})};
     if(r.kind===ETA&&r.shapeIds){const scoped=scopedObservations(r,p,plan);body.predictions=scoped.predictions;body.observations=scoped.observations;}
-    if(auxBlocked&&!availableIds.length&&!pendingIds.length&&active.size)return {status:429,body:{...body,error:'origin_auxiliary_budget_exhausted'}};
+    if(auxBlocked&&!availableIds.length&&!pendingIds.length&&active.size)return {status:429,body:{...body,error:auxBlocked,...throttleMetadata(auxBlocked)}};
     if(queueFull&&!availableIds.length&&!pendingIds.length)return {status:429,body:{...body,error:'interest_queue_full'}};
-    if(blocked&&!availableIds.length&&!pendingIds.length&&active.size)return {status:blocked==='origin_cooldown'||blocked==='origin_budget_exhausted'?429:503,body:{...body,error:blocked}};
+    if(blocked&&!availableIds.length&&!pendingIds.length&&active.size)return {status:throttled(blocked)?429:503,body:{...body,error:blocked,...throttleMetadata(blocked)}};
     return {status:pendingIds.length?202:200,body};
   }
   async function serveInterest(req,res,respond){
@@ -328,7 +344,10 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
     if(++rateCount>requestRate)return respond(429,{error:'interest_rate_limited'});
     let body='',size=0;
     try{for await(const chunk of req){size+=Buffer.byteLength(chunk);if(size>4096)return respond(413,{error:'body_too_large'});body+=chunk;}
-      const result=await interest(JSON.parse(body));return respond(result.status,result.body);
+      const result=await interest(JSON.parse(body));
+      if(result.status===429&&result.body?.retryAt){const ms=Date.parse(result.body.retryAt)-now();if(Number.isFinite(ms))res?.setHeader?.('Retry-After',String(Math.max(1,Math.ceil(ms/1000))));}
+      else if(result.status===429&&result.body?.error==='origin_auxiliary_priority')res?.setHeader?.('Retry-After','1');
+      return respond(result.status,result.body);
     }catch{return respond(400,{error:'invalid_interest'});}
   }
   async function snapshot(kind,routeId=null){

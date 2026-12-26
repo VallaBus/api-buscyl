@@ -182,3 +182,19 @@ test('linked feeds are cache-only empty FULL_DATASET in disabled and shadow, tok
   assert.deepEqual(f.counts(),{stops:0,gps:0});
  }finally{f.c.stop();}}
 });
+
+test('rate mode prioritizes normal demand over queued auxiliary and exposes temporary 429 not daily exhaustion',async()=>{
+ let dispatched=[];const f=fixture({fetchEstimates:async(id,deadline,kind)=>{dispatched.push([id,kind]);return{data:[],meta:{cache:'refreshed',receivedAt:iso(clock)}};}});
+ try{
+  const available={mode:'rate',remaining:{total:4,realtime:4},auxiliary:{limit:null,remaining:1},rate:{minute:{tokens:4},hour:{tokens:8},auxiliary:{normalBusy:false}}};
+  f.block(available);
+  assert.equal((await f.c.interest(scoped({admissionClass:'auxiliary'}))).status,202);
+  assert.equal((await f.c.interest(scoped({stopIds:[T]}))).status,202);
+  await f.c.drain();assert.deepEqual(dispatched,[[T,undefined],[S,'auxiliary']]);
+  const retryAt=iso(clock+5000);f.block({...available,remaining:{total:0,realtime:0},rate:{...available.rate,nextAvailableAt:retryAt}});
+  let r=await f.c.interest(scoped({stopIds:[U]}));assert.equal(r.status,429);assert.equal(r.body.error,'origin_rate_limited');assert.equal(r.body.retryAt,retryAt);
+  r=await f.c.interest(scoped({cacheOnly:true,stopIds:[U]}));assert.equal(r.body.observations[0].reason,'origin_rate_limited');assert.equal(dispatched.length,2);
+  f.block({...available,auxiliary:{limit:null,remaining:0},rate:{...available.rate,auxiliary:{normalBusy:true}}});
+  r=await f.c.interest(scoped({stopIds:[U],admissionClass:'auxiliary'}));assert.equal(r.status,429);assert.equal(r.body.error,'origin_auxiliary_priority');assert.equal(dispatched.length,2);
+ }finally{f.c.stop();}
+});

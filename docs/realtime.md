@@ -110,9 +110,10 @@ change or a cold/restarted in-memory cache cannot fabricate empty-source proof.
 
 An optional private caller may explicitly mark an ordinary, exact-SHA,
 single-variant and single-stop demand `admissionClass:"auxiliary"`. This is not a
-new endpoint or budget bypass. The physical ledger permits **at most 50** such
+new endpoint or budget bypass. In legacy daily mode, the physical ledger permits **at most 50** such
 origin estimate attempts per Madrid service day, within (not additional to)
-the existing realtime and total origin caps. It is disabled by default;
+the existing realtime and total origin caps. Optional rate mode instead uses
+the bounded auxiliary token bucket and direct-demand reserve documented below. It is disabled by default;
 `ORIGIN_AUXILIARY_DAILY_MAX_REQUESTS` must be explicitly configured (0–50) by
 an operator. The durable ledger reserves and counts before each actual physical
 transport, including failures; cache hits and coalesced requests consume no new
@@ -140,3 +141,45 @@ private ingress. Vehicle payloads do not invent measurement timestamps. Existing
 route-only VP endpoint is not a suitable linked feed for an itinerary planner.
 A passenger requesting one stop cannot provide the multiple independent stop
 observations necessary to establish a trip identity; empty is expected.
+
+
+### Optional sustained rate limiter (no daily cutoff)
+
+The default `ORIGIN_LIMIT_MODE=daily` retains the existing daily limits and
+rollback-compatible ledger schema. Set `ORIGIN_LIMIT_MODE=rate` only when an
+operator has approved a sustained realtime request profile. In rate mode all
+four global parameters are required: `ORIGIN_RT_REFILL_PER_MIN`,
+`ORIGIN_RT_BURST`, `ORIGIN_RT_REFILL_PER_HOUR`, `ORIGIN_RT_HOUR_BURST`.
+Every actual physical realtime request consumes one token from **both** buckets;
+refill is continuous at the configured sustained rates, bursts bound tokens
+that can accumulate, and zero disables that bucket. A rate is not a hard
+rolling-window quota: an accumulated burst can be spent in addition to refill.
+The minute/hour buckets persist atomically within the existing locked origin
+ledger. First activation or profile change starts empty (no new free burst);
+restart with unchanged profile preserves tokens and actual elapsed refill. A
+reversed clock or corrupt state fails closed. Legacy daily telemetry is still
+recorded/reset on the Madrid date, but does not stop realtime in rate mode.
+Static origin requests remain disabled independently; static generation needs a
+separate authorized budget/schedule. Existing minimum gap, shared concurrency,
+authorization and positive Retry-After/circuit breaker remain in effect.
+
+Optional auxiliary demand is configured by `ORIGIN_AUX_REFILL_PER_MIN` and
+`ORIGIN_AUX_BURST` (both default 0, each maximum 1). An actual auxiliary
+transport consumes both global tokens plus an auxiliary token; it leaves at
+least two tokens in **each** global bucket and cannot reserve while ordinary
+physical work is active or waiting. Ordinary queued demand precedes auxiliary
+in this mode. Auxiliary work is never queued ahead of direct work and cannot
+bypass the global cap. Its daily count is telemetry only, separate from the
+legacy bounded auxiliary ledger field. No autonomous scanning/retries occur.
+
+In rate mode `/ready` and `/gtfs/status` report `mode: "rate"`, daily telemetry
+`counts`, `limits: {total:null, static:0, realtime:null}`, whole-token
+`remaining`, `auxiliary` telemetry and effective remaining admission, and
+`rate` with minute/hour/auxiliary refill, burst, token levels and
+`nextAvailableAt`/`auxiliaryNextAvailableAt` (null when unavailable indefinitely).
+`resetAt` is null; Madrid midnight `telemetryResetAt` is for reporting only.
+Local token denial uses HTTP 429 `origin_rate_limited`,
+`origin_auxiliary_rate_limited` or `origin_auxiliary_priority`, with a short
+Retry-After when a next time is known, never a daily budget exhaustion marker.
+Existing source 429 cooldown takes precedence. Cache-only reads are unchanged,
+consume no physical tokens and cannot synthesize empty-source evidence.

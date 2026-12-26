@@ -69,9 +69,9 @@ test('versioned health and scheduler status remain compatible',async()=>{
   const base=await listen(app);
   try {
     const health=await fetch(base+'/v1/health').then(r=>r.json());
-    assert.equal(health.status,'ok');assert.equal(health.version,'1.0.5');
+    assert.equal(health.status,'ok');assert.equal(health.version,'1.0.6');
     assert.deepEqual(await fetch(base+'/health').then(r=>r.json()),health);
     const status=await fetch(base+'/v1/gtfs/status').then(r=>r.json());
-    assert.equal(status.version,'1.0.5');assert.ok(Array.isArray(status.coverage));
+    assert.equal(status.version,'1.0.6');assert.ok(Array.isArray(status.coverage));
   } finally {await close(app);}
 });

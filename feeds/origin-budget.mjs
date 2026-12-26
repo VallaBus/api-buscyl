@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import {validRateProfile,validRateState,initializeRate,projectRate,rateDecision,reserveRate,rateView} from './rate-buckets.mjs';
 
 const staticPaths = new Set(['topology/lines','topology/routes','topology/stops','topology/routestops',
  'topology/version','cartography/operators','cartography/provinces','cartography/municipalities',
@@ -34,6 +35,7 @@ function integer(env, name, fallback) {
  return Number(env[name]);
 }
 function config(env) {
+ const mode=env.ORIGIN_LIMIT_MODE||'daily';if(!['daily','rate'].includes(mode))throw Error('Invalid ORIGIN_LIMIT_MODE');
  const total=integer(env,'ORIGIN_DAILY_MAX_REQUESTS',5000);
  const staticMax=integer(env,'ORIGIN_STATIC_DAILY_MAX_REQUESTS',Math.min(3000,Math.floor(total*0.6)));
  const realtime=integer(env,'ORIGIN_REALTIME_DAILY_MAX_REQUESTS',Math.min(2000,total-Math.floor(total*0.6)));
@@ -42,9 +44,13 @@ function config(env) {
  const concurrency=integer(env,'ORIGIN_MAX_CONCURRENT',1);
  const failures=integer(env,'ORIGIN_FAILURE_THRESHOLD',3);
  const backoff=integer(env,'ORIGIN_FAILURE_BACKOFF_MS',30000);
+ const profile=mode==='rate'?{minuteRate:integer(env,'ORIGIN_RT_REFILL_PER_MIN',null),minuteBurst:integer(env,'ORIGIN_RT_BURST',null),
+  hourRate:integer(env,'ORIGIN_RT_REFILL_PER_HOUR',null),hourBurst:integer(env,'ORIGIN_RT_HOUR_BURST',null),
+  auxRate:integer(env,'ORIGIN_AUX_REFILL_PER_MIN',0),auxBurst:integer(env,'ORIGIN_AUX_BURST',0)}:null;
+ if(profile&&!validRateProfile(profile))throw Error('Invalid or missing origin rate configuration');
  if(auxiliary<0 || auxiliary>50 || concurrency<1 || concurrency>16 || failures<1 || backoff<1000 ||
     (total!==null && realtime!==null && realtime>total)) throw Error('Invalid origin budget configuration');
- return {total, staticMax, realtime, auxiliary, interval, concurrency, failures, backoff,
+ return {mode,profile,total, staticMax, realtime, auxiliary, interval, concurrency, failures, backoff,
   configured:[total,staticMax,realtime,interval].every(v=>v!==null)};
 }
 function atomic(file, data) {
@@ -79,7 +85,7 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
  now=Date.now, sleep=ms=>new Promise(r=>setTimeout(r,ms))}={}) {
  const cfg=config(env), file=path.resolve(directory,'.origin-ledger.json');
  let lock=null, opening=null, ledger=null, closed=false, lost=false, tail=Promise.resolve();
- let active=0, waiting=[], nextStart=0;
+ let active=0, activeNormal=0, waiting=[], nextStart=0;
  function serial(fn) {
   const result=tail.then(fn);
   tail=result.catch(()=>{});
@@ -99,6 +105,7 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
        !['static','realtime','total'].every(k=>Number.isSafeInteger(ledger.counts?.[k]) && ledger.counts[k]>=0) ||
        ledger.counts.total!==ledger.counts.static+ledger.counts.realtime ||
        (ledger.auxiliary!==undefined&&(!/^\d{4}-\d{2}-\d{2}$/.test(ledger.auxiliary?.day||'')||ledger.auxiliary.day>ledger.day||!Number.isSafeInteger(ledger.auxiliary.count)||ledger.auxiliary.count<0||ledger.auxiliary.count>50||ledger.auxiliary.day===ledger.day&&ledger.auxiliary.count>ledger.counts.realtime)) ||
+       (cfg.mode==='rate'&&(!Number.isSafeInteger(ledger.lastStart)||ledger.lastStart<0||ledger.rate!==undefined&&!validRateState(ledger.rate,ledger))) ||
        !Number.isFinite(ledger.cooldownUntil) || !Number.isFinite(ledger.lastStart) ||
        !Number.isSafeInteger(ledger.failures) || ledger.failures<0 || typeof ledger.blocked!=='boolean' ||
        ![null,'rate_limit','transport'].includes(ledger.cooldownReason))
@@ -113,6 +120,10 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
     atomic(file,ledger);
    }
    if(!fs.existsSync(file+'.initialized')) atomic(file+'.initialized',{version:1});
+   if(cfg.mode==='rate'){
+    let state;try{state=initializeRate(ledger.rate,cfg.profile,now(),ledger,ledger.day);}catch{throw fault('origin_clock_reversed');}
+    if(state!==ledger.rate){ledger.rate=state;save();}
+   }
    nextStart=Math.max(ledger.lastStart,now())+cfg.interval;
   })();
   await opening;
@@ -127,18 +138,31 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
   if(day<ledger.day) throw fault('origin_clock_reversed');
   if(day!==ledger.day){ledger.day=day;ledger.counts={static:0,realtime:0,total:0};if(ledger.auxiliary)ledger.auxiliary={day,count:0};save();}
  }
- async function slot() {
-  if(active<cfg.concurrency){active++;return;}
+ const normalBusy=()=>activeNormal>0||waiting.some(x=>!x.aux);
+ function priorityFault(){return fault('origin_auxiliary_priority',{status:429,retryAfter:'1'});}
+ async function slot(aux) {
+  // Rate-mode auxiliaries never wait in the physical queue ahead of ordinary
+  // work, and cannot reserve a slot while ordinary work is active or waiting.
+  if(cfg.mode==='rate'&&aux&&(normalBusy()||active>=cfg.concurrency))throw priorityFault();
+  if(active<cfg.concurrency){active++;if(!aux)activeNormal++;return;}
   if(waiting.length>=128) throw fault('origin_queue_full');
-  await new Promise(resolve=>waiting.push(resolve));
+  await new Promise(resolve=>waiting.push({resolve,aux}));
  }
- function release(){if(waiting.length)waiting.shift()();else active--;}
+ function release(aux){
+  if(!aux)activeNormal--;
+  if(waiting.length){const next=waiting.shift();if(!next.aux)activeNormal++;next.resolve();}else active--;
+ }
+ function rateFault(decision,aux,t){
+  const wait=decision.waitMs===null?null:Math.max(1,decision.waitMs);
+  return fault(aux?'origin_auxiliary_rate_limited':'origin_rate_limited',{status:429,
+   ...(wait===null?{}:{resetAt:new Date(t+wait).toISOString(),retryAfter:String(Math.max(1,Math.ceil(wait/1000)))})});
+ }
  async function fetchOrigin(url, options, fetchFn, admissionClass) {
   const kind=classify(url);
   const aux=admissionClass==='auxiliary';
   if(admissionClass!==undefined&&(!aux||kind!=='realtime'||!new URL(url).pathname.endsWith('/estimations')))throw fault('origin_admission_class_invalid');
   await open();
-  await slot();
+  await slot(aux);
   try {
    // Serialize the interval, ledger reservation and invocation. The transport
    // promise is deliberately not awaited under the reservation mutex.
@@ -148,22 +172,36 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
     started=await serial(async()=>{
     if(closed || lost) throw fault('origin_authority_unavailable');
     const t=now();
-    if(t<ledger.lastStart) throw fault('origin_clock_reversed');
+    if(t<ledger.lastStart||cfg.mode==='rate'&&t<ledger.rate.at) throw fault('origin_clock_reversed');
     if(options?.signal?.aborted) throw fault('origin_request_expired');
     rollover(t);
-    if(ledger.blocked) throw fault('origin_access_blocked');
-    if(t<ledger.cooldownUntil) throw fault(ledger.cooldownReason==='rate_limit'?'origin_cooldown':'origin_circuit_open',{
+    if(cfg.mode==='rate')ledger.rate=projectRate(ledger.rate,t);
+    if(ledger.blocked){if(cfg.mode==='rate')save();throw fault('origin_access_blocked');}
+    if(t<ledger.cooldownUntil){if(cfg.mode==='rate')save();throw fault(ledger.cooldownReason==='rate_limit'?'origin_cooldown':'origin_circuit_open',{
      status:ledger.cooldownReason==='rate_limit'?429:503,
      resetAt:new Date(ledger.cooldownUntil).toISOString(),
-     retryAfter:String(Math.ceil((ledger.cooldownUntil-t)/1000))});
+     retryAfter:String(Math.ceil((ledger.cooldownUntil-t)/1000))});}
     const c=ledger.counts;
-    const auxCount=ledger.auxiliary?.day===ledger.day?ledger.auxiliary.count:0;
-    if(aux&&auxCount>=cfg.auxiliary)throw fault('origin_auxiliary_budget_exhausted',{resetAt:resetAt(t)});
-    const reserve=kind==='static' ? Math.max(0,cfg.realtime-c.realtime) : 0;
-    if(c.total>=cfg.total || c[kind]>=(kind==='static'?cfg.staticMax:cfg.realtime) ||
-       c.total>=cfg.total-reserve) throw fault('origin_budget_exhausted',{resetAt:resetAt(t)});
-    if(t<nextStart) return {wait:nextStart-t};
-    c.total++;c[kind]++;if(aux)ledger.auxiliary={day:ledger.day,count:auxCount+1};ledger.lastStart=t;nextStart=t+cfg.interval;
+    if(cfg.mode==='rate'){
+     // Persist the actual elapsed refill point even on a denied admission.
+     // Read-only status projections never advance the authoritative clock.
+     if(kind==='static'){save();throw fault('origin_static_disabled');}
+     if(aux&&normalBusy()){save();throw priorityFault();}
+     const decision=rateDecision(ledger.rate,aux);
+     if(!decision.allowed){save();throw rateFault(decision,aux,t);}
+     if(t<nextStart){save();return {wait:nextStart-t};}
+     ledger.rate=reserveRate(ledger.rate,aux,ledger.day);
+     c.total++;c.realtime++;
+    }else{
+     const auxCount=ledger.auxiliary?.day===ledger.day?ledger.auxiliary.count:0;
+     if(aux&&auxCount>=cfg.auxiliary)throw fault('origin_auxiliary_budget_exhausted',{resetAt:resetAt(t)});
+     const reserve=kind==='static' ? Math.max(0,cfg.realtime-c.realtime) : 0;
+     if(c.total>=cfg.total || c[kind]>=(kind==='static'?cfg.staticMax:cfg.realtime) ||
+        c.total>=cfg.total-reserve) throw fault('origin_budget_exhausted',{resetAt:resetAt(t)});
+     if(t<nextStart) return {wait:nextStart-t};
+     c.total++;c[kind]++;if(aux)ledger.auxiliary={day:ledger.day,count:auxCount+1};
+    }
+    ledger.lastStart=t;nextStart=t+cfg.interval;
     save(); // A crash after this point never refunds the attempt.
     nextStart=now()+cfg.interval;
     let promise;
@@ -189,12 +227,22 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
     save();
    });
    return response;
-  } finally {release();}
+  } finally {release(aux);}
  }
  function status() {
   const t=now(), day=dayKey(t);
   const counts=ledger?(ledger.day===day?{...ledger.counts}:{total:0,static:0,realtime:0}):null;
   const auxCount=ledger?(ledger.auxiliary?.day===day?ledger.auxiliary.count:0):null;
+  if(cfg.mode==='rate'){
+   let v=null;try{if(ledger?.rate)v=rateView(ledger.rate,t,day,normalBusy());}catch{}
+   const available=!!ledger&&!lost&&!closed&&!!v&&t>=ledger.lastStart;
+   if(v){const eligible=stamp=>stamp===null||ledger.blocked?null:new Date(Math.max(Date.parse(stamp),nextStart,ledger.cooldownUntil)).toISOString();
+    v.rate.nextAvailableAt=eligible(v.rate.nextAvailableAt);v.rate.auxiliaryNextAvailableAt=eligible(v.rate.auxiliaryNextAvailableAt);}
+   return {mode:'rate',configured:cfg.configured,available,day,ledgerDay:ledger?.day||null,resetAt:null,telemetryResetAt:resetAt(t),
+    counts,limits:{total:null,static:0,realtime:null},remaining:v?{total:v.remaining,static:0,realtime:v.remaining}:null,
+    auxiliary:{limit:cfg.profile.auxRate&&cfg.profile.auxBurst?null:0,count:v?.auxCount??null,remaining:v?.auxRemaining??null},
+    rate:v?.rate??null,cooldownUntil:ledger?.cooldownUntil||null,cooldownReason:ledger?.cooldownReason||null,blocked:ledger?.blocked||false};
+  }
   return {configured:cfg.configured,available:!!ledger&&!lost&&!closed,
    day,ledgerDay:ledger?.day || null,resetAt:resetAt(t),
    counts,limits:{total:cfg.total,static:cfg.staticMax,realtime:cfg.realtime},
