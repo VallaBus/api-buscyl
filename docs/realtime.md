@@ -50,174 +50,78 @@ Para una comprobación autorizada posterior, seleccionar como máximo dos línea
 
 La inferencia consulta por defecto como máximo cuatro paradas por variante con servicio previsto y 36 por línea, dentro de una ventana de 20 minutos anteriores y posteriores. `LINE_RT_MAX_STOPS_PER_ROUTE`, `LINE_RT_MAX_STOPS_TOTAL`, `LINE_RT_LOOKAHEAD_SECONDS` y `LINE_RT_LOOKBEHIND_SECONDS` configuran los límites. Se reutilizan paradas compartidas y muestras recientes. Las posiciones se solicitan por lotes de variantes activas, independientemente de las estimaciones. Las consultas de ETA directa por parada no dependen del muestreo. Las paradas no muestreadas no implican ausencia de estimaciones ni cobertura completa.
 
-### Optional independent stop predictions (non-GTFS extension)
+### Predicciones independientes por parada (extensión opcional, no GTFS)
 
-When aggregate realtime, `LINE_AGGREGATE_TU_ENABLED=true` and `LINE_AGGREGATE_PREDICTIONS_ENABLED=true`
-are enabled, `GET /v1/gtfs/aggregate/stop-predictions` returns JSON with
-`version: 1`, `generationId`, `coverage`, and `predictions`. Each prediction
-has the static GTFS `routeId` and `stopId`, an opaque source `predictionId`
-(the source variant and operational expedition, not a GTFS trip ID),
-`arrivalTime` and `receivedAt` (UTC ISO timestamps), and `ageSeconds`.
-Only observations marked real by the source, with known static route/stop
-and fresh reception, are included; past arrivals are removed. A prediction
-does not identify a static scheduled trip or a particular GPS vehicle.
-The optional `shapeId` is the exact source variant identity, while `destination`, when present, is the uniquely agreed validated static headsign for that variant and stop across the service dates considered. Neither establishes trip identity.
-The same existing bounded TripUpdates collector materializes the cache; a
-read never requests more data from the origin. Coverage is sampling-based:
-absence is not proof of no service. The endpoint returns 503 when no fresh
-line sample is available. Standard TripUpdates remain conservative.
+Con el tiempo real agregado, `LINE_AGGREGATE_TU_ENABLED=true` y `LINE_AGGREGATE_PREDICTIONS_ENABLED=true`, `GET /v1/gtfs/aggregate/stop-predictions` devuelve un JSON con `version: 1`, `generationId`, `coverage` y `predictions`. Cada predicción contiene:
 
-For opt-in aggregate GPS batching, `LINE_AGGREGATE_VP_BATCH_VARIANTS=true`
-plans active variants across the published aggregate before requesting them.
-It groups up to 16 active variants in each shared cached positions request,
-up to four sequential requests per cycle at a minimum 30-second interval.
-No variant requests are made for inactive scheduled service. Above 64 active
-variants the collector fails closed; failed chunks cause affected lines to be
-omitted, not silently reported as empty. This option is enabled by default for a configured line selection.
-TripUpdates and stop-prediction estimation budgets remain unchanged.
+- `routeId` y `stopId` del GTFS estático.
+- `predictionId`, un identificador opaco del origen (variante y expedición operativa; no es un trip ID de GTFS).
+- `arrivalTime` y `receivedAt` (ISO, en UTC) y `ageSeconds`.
+- `shapeId`, opcional: la variante exacta del origen.
+- `destination`, cuando existe: el destino estático validado en el que coinciden todas las fechas de servicio consideradas para esa variante y parada.
 
-### Exact-scope cached stop observations and optional predecessor admission
+Ni `shapeId` ni `destination` identifican un viaje. Solo se incluyen observaciones que el origen marca como reales, con línea y parada estáticas conocidas y recepción reciente; las llegadas pasadas se eliminan. Una predicción no identifica una expedición programada ni un vehículo GPS concreto.
 
-The existing version-1 private demand endpoint accepts a single optional ETA
-`shapeIds` entry to scope the stop request to that exact GTFS variant. A scoped
-request must use stops served by that variant; inactive service does not dispatch.
-Existing unscoped ETA/GPS requests retain their original semantics.
+La caché la alimenta el mismo recolector acotado de TripUpdates; una lectura nunca pide más datos al origen. La cobertura es por muestreo: la ausencia de datos no demuestra que no haya servicio. Si no hay ninguna muestra reciente de línea, se devuelve 503. Los TripUpdates estándar siguen siendo conservadores.
 
-For a pure lookup of previously materialized observations, supply `cacheOnly:true`
-with `kind:"stop-predictions"`, exact `staticSha256`, one `shapeIds` variant,
-and one to eight `stopIds`. This validates the current published generation and
-variant-stop membership locally. It does not enqueue, refresh, re-materialize
-cross-context raw data, change demand counters, or reserve an origin request.
-Ordinary HTTP authorization and request-rate controls still apply. The response
-is HTTP 200 after successful scope validation (even if no cache is available)
-and contains `observations` per requested stop with exact `stopId`, `shapeId`,
-`status` and, for a successful receipt, `receivedAt`. Statuses:
+Para agrupar las consultas GPS del agregado, `LINE_AGGREGATE_VP_BATCH_VARIANTS=true` planifica las variantes activas de todo el agregado publicado antes de pedirlas. Agrupa hasta 16 variantes activas en cada petición de posiciones, que comparte caché, con un máximo de cuatro peticiones secuenciales por ciclo y un intervalo mínimo de 30 segundos. No se piden variantes sin servicio programado activo. Por encima de 64 variantes activas, el recolector falla de forma cerrada; si falla un lote, sus líneas se omiten en lugar de presentarse como vacías. Está activado por defecto cuando hay una selección de líneas. Los presupuestos de estimaciones de TripUpdates y de predicciones por parada no cambian.
 
-- `fresh`: genuine current prediction rows for that exact scope;
-- `fetched_no_eta`: a valid successful current receipt proves no genuine ETA for
-  that exact variant, not a miss, failure, stale response, malformed payload or
-  filtered/expired real estimate, or a previous empty receipt superseded by a
-  newer failed/pending refresh;
-- `pending`: the exact context already has an outstanding refresh;
-- `inactive`: no eligible service at that variant-stop;
-- `unavailable`: no valid proof, with a reason (for example `cache_miss`,
-  `cache_expired`, `source_error`, `source_invalid`, `eta_unusable_or_expired`,
-  or an origin budget/cooldown reason).
+### Observaciones de parada en caché con ámbito exacto y consulta auxiliar opcional
 
-Scoped ordinary demands also include those observations. Consumers must not
-interpret generic `availableStopIds` as proof of fetched-no-ETA. A generation
-change or a cold/restarted in-memory cache cannot fabricate empty-source proof.
+El endpoint privado de demanda (versión 1) admite un único `shapeIds` opcional en las solicitudes de ETA para limitarlas a esa variante GTFS exacta. Una solicitud con ámbito debe usar paradas atendidas por la variante; si no hay servicio activo, no se envía ninguna consulta. Las solicitudes de ETA y GPS sin ámbito conservan su comportamiento original.
 
-### Exact-scope cached vehicle positions
+Para consultar solo observaciones ya materializadas, envíe `cacheOnly:true` con `kind:"stop-predictions"`, el `staticSha256` exacto, una variante en `shapeIds` y entre uno y ocho `stopIds`. La generación publicada y la pertenencia de las paradas a la variante se validan localmente. Esta lectura no encola, no refresca, no vuelve a materializar datos de otros contextos, no altera los contadores de demanda y no reserva consultas al origen. La autorización HTTP y el límite de peticiones habituales se siguen aplicando.
 
-`kind:"vehicle-positions"` supports `cacheOnly:true` with exact
-`staticSha256` and exactly one `shapeIds` entry known to the requested route.
-This is a materialized read, never an interest admission, queue operation,
-refresh, source call or demand counter change; the ordinary HTTP authorization
-and request-rate controls still apply. The response is HTTP 200 after valid
-scope verification and includes `cacheOnly:true`, `status` (`fresh`, `pending`
-or `unavailable`), exact shape coverage and `positions`. Rows retain their
-original `receivedAt` and increasing `ageSeconds`, at most 90 seconds old.
-A successfully materialized exact receipt (including a genuine empty response)
-includes a top-level `receivedAt` from that exact shape, not the oldest receipt
-of a mixed cache/batch. An omitted shape key is not a successful empty payload.
-A malformed, conflicting, expired, failed or inactive observation cannot claim
-a fresh empty receipt. An exact pending job
-reports `pending`, retaining a still-valid previous receipt if present; a read
-never starts or retries the job. No cross-route rematerialization, trip IDs or
-inferred measured vehicle timestamps. Wrong static SHA yields 409; a bad
-route/shape scope is rejected. Ordinary GPS response semantics remain unchanged;
-valid singleton exact-SHA demands may additionally include the same trustworthy
-`receivedAt` field. Consumers must not treat a legacy empty position list alone
-as proof of a successful scoped observation.
+Si el ámbito es válido, la respuesta es HTTP 200 aunque no haya caché, y contiene `observations` por parada solicitada, con `stopId`, `shapeId` y `status` exactos y, si hubo una recepción correcta, `receivedAt`. Estados posibles:
 
-A positive exact-scope position can remain available during an outstanding
-refresh or a positively classified temporary transport/rate/queue failure, only
-up to its **original** 90-second receipt lifetime. This is not a new successful
-read: `status` is `pending` or `unavailable`, `coverage.retained:true`,
-`coverage.retainedReason` identifies the bounded reason (`pending`, `network`,
-`http`, `budget`, or `queue`), and the unchanged original `receivedAt` and
-positions are returned. The exact normal singleton request can expose this same
-marker; route-wide legacy responses retain their original semantics. No refresh
-or retry is added. A successful current response with an explicitly present
-empty shape clears prior positions. An omitted shape, malformed/conflicting
-payload, access denial, unknown failure, contradictory repeated receipt,
-static-generation mismatch or expired receipt never provides retained proof;
-a subsequent transient cannot resurrect such invalidated evidence. Retained
-positions do not create or renew linked trip evidence.
+- `fresh`: hay predicciones reales y vigentes para ese ámbito exacto.
+- `fetched_no_eta`: una recepción correcta y vigente demuestra que no hay ETA real para esa variante exacta. No equivale a una ausencia en caché, un fallo, una respuesta caducada o mal formada, una estimación real filtrada o vencida, ni una recepción vacía anterior superada por un refresco posterior fallido o pendiente.
+- `pending`: ese contexto exacto ya tiene un refresco en curso.
+- `inactive`: no hay servicio elegible para esa variante y parada.
+- `unavailable`: no hay prueba válida; se indica el motivo (por ejemplo `cache_miss`, `cache_expired`, `source_error`, `source_invalid`, `eta_unusable_or_expired` o un motivo de presupuesto o pausa del origen).
 
-An optional private caller may explicitly mark an ordinary, exact-SHA,
-single-variant and single-stop demand `admissionClass:"auxiliary"`. This is not a
-new endpoint or budget bypass. In legacy daily mode, the physical ledger permits **at most 50** such
-origin estimate attempts per Madrid service day, within (not additional to)
-the existing realtime and total origin caps. Optional rate mode instead uses
-the bounded auxiliary token bucket and direct-demand reserve documented below. It is disabled by default;
-`ORIGIN_AUXILIARY_DAILY_MAX_REQUESTS` must be explicitly configured (0–50) by
-an operator. The durable ledger reserves and counts before each actual physical
-transport, including failures; cache hits and coalesced requests consume no new
-reservation. `/ready` and `/gtfs/status` budget diagnostics include additive
-`auxiliary:{limit,count,remaining}` while existing totals and limits stay
-unchanged. No autonomous predecessor selection or background retries occur in
-this API; the authorized consumer chooses at most one relevant earlier stop.
+Las solicitudes ordinarias con ámbito también incluyen estas observaciones. Los consumidores no deben interpretar el campo genérico `availableStopIds` como prueba de `fetched_no_eta`. Un cambio de generación o una caché en memoria vacía o reiniciada no pueden fabricar una prueba de respuesta vacía.
 
-### Experimental linked-only GTFS-RT under demand
+### Posiciones de vehículos en caché con ámbito exacto
 
-`LINE_DEMAND_LINK_MODE=disabled` (default) does not run the matcher. `shadow`
-can assess previously demanded, fresh real stop estimates and positions without
-new origin calls: exact static cohort, shape, date, held-out stop, two independently
-received rounds and movement/receipt thresholds must all agree. Independent ETA
-and route-only vehicle position APIs remain unchanged. `publish` is experimental
-and should never be enabled without independently verified actual positive links
-and false-positive review. Synthetic tests only establish mechanics.
+`kind:"vehicle-positions"` admite `cacheOnly:true` con el `staticSha256` exacto y exactamente una entrada en `shapeIds`, conocida para la línea solicitada. Es una lectura de datos materializados: no admite interés, no usa la cola, no refresca, no llama al origen y no altera los contadores de demanda. La autorización HTTP y el límite de peticiones habituales se siguen aplicando.
 
-Private `/v1/gtfs/aggregate/linked-trip-updates` and
-`/v1/gtfs/aggregate/linked-vehicle-positions` return `FULL_DATASET` protobuf
-with only certified native trip/date identities, or an empty dataset in disabled/shadow
-or when no current proof survives. GET does not trigger a source query. A shared
-private demand token, if configured, applies; do not expose these feeds without
-private ingress. Vehicle payloads do not invent measurement timestamps. Existing
-route-only VP endpoint is not a suitable linked feed for an itinerary planner.
-A passenger requesting one stop cannot provide the multiple independent stop
-observations necessary to establish a trip identity; empty is expected.
+Tras verificar el ámbito, la respuesta es HTTP 200 e incluye `cacheOnly:true`, `status` (`fresh`, `pending` o `unavailable`), la cobertura exacta de la variante y `positions`. Las filas conservan su `receivedAt` original y un `ageSeconds` creciente, con un máximo de 90 segundos de antigüedad. Una recepción exacta materializada correctamente, aunque sea una respuesta realmente vacía, incluye en el nivel superior el `receivedAt` de esa variante, no el de la recepción más antigua de una caché o lote mixtos.
 
+- Una variante omitida en la respuesta no equivale a una respuesta vacía correcta.
+- Una observación mal formada, contradictoria, caducada, fallida o inactiva no puede presentarse como recepción vacía vigente.
+- Un trabajo exacto en curso indica `pending` y conserva la recepción anterior si sigue siendo válida; una lectura nunca inicia ni reintenta el trabajo.
+- No se vuelven a materializar datos de otras líneas ni se incluyen trip IDs u horas de medición inferidas.
+- Un SHA estático incorrecto devuelve 409, y se rechaza un ámbito de línea o variante no válido.
 
-### Optional sustained rate limiter (no daily cutoff)
+El comportamiento de las respuestas GPS ordinarias no cambia; las solicitudes válidas de una sola variante con SHA exacto pueden incluir además el mismo `receivedAt` fiable. Los consumidores no deben tratar una lista de posiciones vacía del formato anterior como prueba, por sí sola, de una observación con ámbito correcta.
 
-The default `ORIGIN_LIMIT_MODE=daily` retains the existing daily limits and
-rollback-compatible ledger schema. Set `ORIGIN_LIMIT_MODE=rate` only when an
-operator has approved a sustained realtime request profile. In rate mode all
-four global parameters are required: `ORIGIN_RT_REFILL_PER_MIN`,
-`ORIGIN_RT_BURST`, `ORIGIN_RT_REFILL_PER_HOUR`, `ORIGIN_RT_HOUR_BURST`.
-Every actual physical realtime request consumes one token from **both** buckets;
-refill is continuous at the configured sustained rates, bursts bound tokens
-that can accumulate, and zero disables that bucket. A rate is not a hard
-rolling-window quota: an accumulated burst can be spent in addition to refill.
-The minute/hour buckets persist atomically within the existing locked origin
-ledger. First activation or profile change starts empty (no new free burst);
-restart with unchanged profile preserves tokens and actual elapsed refill. A
-reversed clock or corrupt state fails closed. Legacy daily telemetry is still
-recorded/reset on the Madrid date, but does not stop realtime in rate mode.
-Static origin requests remain disabled independently; static generation needs a
-separate authorized budget/schedule. Existing minimum gap, shared concurrency,
-authorization and positive Retry-After/circuit breaker remain in effect.
+Una posición con ámbito exacto puede seguir disponible durante un refresco pendiente o un fallo temporal claramente identificado de transporte, tasa o cola, pero solo hasta los 90 segundos de su recepción **original**. No es una lectura nueva: `status` es `pending` o `unavailable`, `coverage.retained:true`, `coverage.retainedReason` indica el motivo (`pending`, `network`, `http`, `budget` o `queue`) y se devuelven sin cambios el `receivedAt` y las posiciones originales. La solicitud normal de una sola variante exacta puede mostrar esta misma marca; las respuestas anteriores de línea completa conservan su significado. No se añaden refrescos ni reintentos.
 
-Optional auxiliary demand is configured by `ORIGIN_AUX_REFILL_PER_MIN` and
-`ORIGIN_AUX_BURST` (both default 0, each maximum 1). An actual auxiliary
-transport consumes both global tokens plus an auxiliary token; it leaves at
-least two tokens in **each** global bucket and cannot reserve while ordinary
-physical work is active or waiting. Ordinary queued demand precedes auxiliary
-in this mode. Auxiliary work is never queued ahead of direct work and cannot
-bypass the global cap. Its daily count is telemetry only, separate from the
-legacy bounded auxiliary ledger field. No autonomous scanning/retries occur.
+Una respuesta vigente y correcta que incluye la variante vacía de forma explícita borra las posiciones anteriores. Nunca sirven como prueba conservada una variante omitida, una respuesta mal formada o contradictoria, una denegación de acceso, un fallo desconocido, una recepción repetida contradictoria, una generación estática distinta o una recepción caducada; un fallo temporal posterior no puede recuperar la evidencia así invalidada. Las posiciones conservadas no crean ni renuevan evidencia de viajes enlazados.
 
-In rate mode `/ready` and `/gtfs/status` report `mode: "rate"`, daily telemetry
-`counts`, `limits: {total:null, static:0, realtime:null}`, whole-token
-`remaining`, `auxiliary` telemetry and effective remaining admission, and
-`rate` with minute/hour/auxiliary refill, burst, token levels and
-`nextAvailableAt`/`auxiliaryNextAvailableAt` (null when unavailable indefinitely).
-`resetAt` is null; Madrid midnight `telemetryResetAt` is for reporting only.
-Local token denial uses HTTP 429 `origin_rate_limited`,
-`origin_auxiliary_rate_limited` or `origin_auxiliary_priority`, with a short
-Retry-After when a next time is known, never a daily budget exhaustion marker.
-Existing source 429 cooldown takes precedence. Cache-only reads are unchanged,
-consume no physical tokens and cannot synthesize empty-source evidence.
+Un llamante privado puede marcar expresamente con `admissionClass:"auxiliary"` una solicitud ordinaria con SHA exacto, una sola variante y una sola parada. No es un endpoint nuevo ni una forma de eludir el presupuesto. En el modo diario, el registro físico permite **como máximo 50** consultas de estimaciones de este tipo por día de servicio en Madrid, incluidas en los límites de tiempo real y total, no añadidas a ellos. El modo opcional por tasa usa en su lugar el depósito auxiliar acotado y la reserva para la demanda directa que se describen más abajo.
+
+Está desactivado por defecto: el operador debe configurar `ORIGIN_AUXILIARY_DAILY_MAX_REQUESTS` (0–50). El registro persistente reserva y cuenta antes de cada transporte físico, incluidos los fallos; los aciertos de caché y las solicitudes agrupadas no consumen reservas nuevas. Los diagnósticos de presupuesto de `/ready` y `/gtfs/status` añaden `auxiliary:{limit,count,remaining}` sin cambiar los totales y límites existentes. La API no elige por su cuenta paradas anteriores ni reintenta en segundo plano; el consumidor autorizado elige como máximo una parada anterior relevante.
+
+### GTFS-RT experimental solo con viajes enlazados, bajo demanda
+
+`LINE_DEMAND_LINK_MODE=disabled` (predeterminado) no ejecuta el proceso de correspondencia. `shadow` evalúa, sin nuevas llamadas al origen, estimaciones reales y posiciones vigentes ya solicitadas: deben coincidir la cohorte estática exacta, la variante, la fecha, una parada reservada para el contraste, dos rondas recibidas de forma independiente y los umbrales de movimiento y recepción. Las API independientes de ETA y de posiciones por línea no cambian. `publish` es experimental y no debe activarse sin enlaces positivos reales verificados de forma independiente y sin revisar los falsos positivos. Las pruebas sintéticas solo comprueban el mecanismo.
+
+Los endpoints privados `/v1/gtfs/aggregate/linked-trip-updates` y `/v1/gtfs/aggregate/linked-vehicle-positions` devuelven un protobuf `FULL_DATASET` que solo contiene identidades certificadas de viaje y fecha, o un conjunto vacío en los modos `disabled` y `shadow` o cuando no queda ninguna prueba vigente. Una lectura GET no consulta el origen. Si está configurado, se exige el token privado de demanda; no exponga estos feeds sin un acceso privado. Los datos de vehículos no inventan horas de medición. El endpoint existente de posiciones por línea no es adecuado como feed enlazado para un planificador de rutas. Un viajero que consulta una sola parada no aporta las observaciones independientes de varias paradas que hacen falta para identificar un viaje: lo esperable es un resultado vacío.
+
+<a id="optional-sustained-rate-limiter-no-daily-cutoff"></a>
+
+### Limitador opcional por tasa sostenida (sin corte diario)
+
+El modo predeterminado, `ORIGIN_LIMIT_MODE=daily`, conserva los límites diarios y un formato de registro compatible con versiones anteriores. Use `ORIGIN_LIMIT_MODE=rate` solo cuando un operador haya aprobado un perfil sostenido de consultas en tiempo real. En ese modo son obligatorios los cuatro parámetros globales: `ORIGIN_RT_REFILL_PER_MIN`, `ORIGIN_RT_BURST`, `ORIGIN_RT_REFILL_PER_HOUR` y `ORIGIN_RT_HOUR_BURST`.
+
+Cada consulta física de tiempo real gasta un token de **ambos** depósitos. La recarga es continua a las tasas configuradas, la ráfaga limita los tokens que pueden acumularse y cero desactiva ese depósito. Una tasa no es una cuota estricta por ventana móvil: una ráfaga acumulada puede gastarse además de la recarga.
+
+Los depósitos por minuto y por hora se guardan de forma atómica en el registro bloqueado del origen. La primera activación o un cambio de perfil empiezan vacíos, sin ráfaga gratuita; un reinicio con el mismo perfil conserva los tokens y la recarga realmente transcurrida. Un reloj que retrocede o un estado corrupto fallan de forma cerrada. La telemetría diaria se sigue registrando y se reinicia según la fecha de Madrid, pero no detiene el tiempo real en este modo. Las consultas estáticas al origen siguen desactivadas aparte: generar horarios requiere un presupuesto y un horario autorizados por separado. Se mantienen el intervalo mínimo, la concurrencia compartida, la autorización, el respeto a `Retry-After` y el cortacircuitos.
+
+La demanda auxiliar opcional se configura con `ORIGIN_AUX_REFILL_PER_MIN` y `ORIGIN_AUX_BURST` (ambos 0 por defecto, máximo 1). Una consulta auxiliar real gasta los dos tokens globales y uno auxiliar, deja al menos dos tokens en **cada** depósito global y no puede reservar mientras haya trabajo físico ordinario activo o en espera. En este modo, la demanda ordinaria en cola va antes que la auxiliar, que nunca se adelanta al trabajo directo ni elude el límite global. Su recuento diario es solo telemetría, separado del campo auxiliar acotado del registro anterior. No hay exploración ni reintentos autónomos.
+
+En el modo por tasa, `/ready` y `/gtfs/status` informan de `mode: "rate"`, los `counts` diarios de telemetría, `limits: {total:null, static:0, realtime:null}`, el `remaining` en tokens enteros, la telemetría `auxiliary` con su admisión efectiva restante, y `rate`, con la recarga, la ráfaga y los niveles por minuto, hora y auxiliar, además de `nextAvailableAt` y `auxiliaryNextAvailableAt` (null si no hay disponibilidad prevista). `resetAt` es null; `telemetryResetAt`, la medianoche de Madrid, es solo informativo.
+
+Una denegación local por falta de tokens devuelve HTTP 429 con `origin_rate_limited`, `origin_auxiliary_rate_limited` u `origin_auxiliary_priority`, y un `Retry-After` breve cuando se conoce el siguiente momento disponible. Nunca se marca como agotamiento del presupuesto diario. Una pausa ya activa por un 429 del origen tiene prioridad. Las lecturas solo de caché no cambian: no gastan tokens físicos ni pueden fabricar pruebas de respuesta vacía.

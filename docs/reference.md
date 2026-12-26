@@ -100,58 +100,31 @@ El código de este proyecto se distribuye bajo [GNU Affero General Public Licens
 
 Al ofrecer una versión modificada del servicio por red, facilite a los usuarios el acceso al código fuente correspondiente conforme a la sección 13 de la AGPL.
 
-### Optional stop municipality metadata
+### Municipio de las paradas (opcional)
 
-`LINE_STOP_METADATA_ENABLED=true` enables the optional sidecar (disabled by
- default). `GET /v1/gtfs/aggregate/stop-metadata?sha256=<aggregate ZIP SHA-256>`
- returns `{ "schemaVersion":1, "feedSha256":"…", "stops":[{"stopId":"…", "municipality":"…"}] }`.
- The caller should supply the SHA of its imported static archive to prevent any
- mismatch. The service returns 503 when sidecar coverage or generation identity
- cannot be validated, and 404 when disabled. It never fetches the upstream API
- in response to a metadata request. Source municipality names are preserved and
- raw GTFS stop IDs remain unchanged; no standard GTFS fields are repurposed.
+`LINE_STOP_METADATA_ENABLED=true` activa un archivo complementario, desactivado por defecto. `GET /v1/gtfs/aggregate/stop-metadata?sha256=<SHA-256 del ZIP agregado>` devuelve `{ "schemaVersion":1, "feedSha256":"…", "stops":[{"stopId":"…", "municipality":"…"}] }`. Indique el SHA del archivo estático que haya importado para evitar discrepancias. Se devuelve 503 si no se puede validar la cobertura del archivo o la identidad de la generación, y 404 si está desactivado. Una petición de metadatos nunca consulta el origen. Se conservan los nombres de municipio del origen y los identificadores de parada del GTFS no cambian; no se reutiliza ningún campo estándar de GTFS.
 
- The existing nightly aggregate command optionally refreshes this separate
- sidecar after successful static publication, using bulk cached topology and
- municipality catalogues under the existing source budget. Failure leaves the
- static archive and previously accepted matching sidecar untouched. No per-stop
- requests are made. To enrich a pre-generated seed without any source traffic,
- use saved authorized source files:
+La generación nocturna del agregado puede refrescar este archivo tras publicar correctamente el estático, con los catálogos generales de topología y municipios en caché y dentro del presupuesto existente. Si falla, no se tocan el archivo estático ni el complementario aceptado anteriormente. No se hacen consultas por parada. Para completar una generación previa sin tráfico hacia el origen, use archivos guardados y autorizados:
 
- ```sh
- python3 feeds/stop-metadata.py --directory "$LINE_DATA_DIR" \
-   --stops /path/to/retained/topology-stops.json \
-   --municipalities /path/to/retained/cartography-municipalities.json
- ```
+```sh
+python3 feeds/stop-metadata.py --directory "$LINE_DATA_DIR" \
+  --stops /ruta/a/topology-stops.json \
+  --municipalities /ruta/a/cartography-municipalities.json
+```
 
- The command validates all aggregate stop IDs against the exact two-field source
- municipality key and checks the aggregate archive hash. Data and internal source
- hashes are kept in the data volume, not in the repository. Generation archives
- are unchanged. Metadata remains optional to consumers and does not change
- readiness or realtime behavior.
+El comando valida todos los identificadores de parada del agregado con la clave exacta de municipio del origen, formada por dos campos, y comprueba el hash del ZIP. Los datos y los hashes internos se guardan en el volumen de datos, no en el repositorio. Los ZIP de las generaciones no cambian. Los metadatos son opcionales para los consumidores y no afectan a la disponibilidad ni al tiempo real.
 
-### Agency display names and offline presentation-only updates
+### Nombres de operadores y actualización sin conexión
 
-Static exports keep the source operator identifier as `agency_id`, while
-`agency_name` prefers the actual official operator name (`sOperator`) over the
-concession label (`sName`). Missing names fall back to the source label and then
-the operator identifier; no route, trip, stop or service ID changes.
+Las exportaciones estáticas conservan el identificador de operador del origen en `agency_id`. En `agency_name` se prefiere el nombre oficial del operador (`sOperator`) a la denominación de la concesión (`sName`). Si falta, se usa la denominación del origen y, en último término, el identificador del operador. No cambia ningún identificador de línea, viaje, parada o servicio.
 
-To update agency display names in an already-generated seed without re-fetching
-schedules, use a previously retained official bulk operator catalogue and a new
-separate output directory:
+Para actualizar los nombres en una generación existente sin volver a consultar los horarios, use un catálogo oficial de operadores guardado previamente y un directorio de salida nuevo:
 
 ```sh
 python3 feeds/rebuild-agency-names.py \
-  --source-directory /path/to/old/seed \
-  --output-directory /path/to/new/seed \
-  --operators /path/to/retained/operators.json
+  --source-directory /ruta/a/generacion/anterior \
+  --output-directory /ruta/a/generacion/nueva \
+  --operators /ruta/a/operators.json
 ```
 
-This copies unchanged raw snapshots and their original receipt dates, assigns
-new immutable generation identifiers, changes only `agency_name`, validates each
-line using the normal validator, and builds the normal aggregate. It refuses to
-publish an output if any other GTFS table changes. The original seed is never
-modified. If stop metadata is enabled, rebuild it separately for the new aggregate
-SHA from retained source data before activation. Do not copy origin ledgers from
-seed directories; keep the deployment's persistent budget state.
+El comando copia sin cambios las capturas y sus fechas de recepción originales, asigna nuevos identificadores inmutables de generación, cambia solo `agency_name`, valida cada línea con el validador habitual y construye el agregado normal. Se niega a publicar si cambia cualquier otra tabla GTFS y nunca modifica los datos de partida. Si los metadatos de paradas están activados, regenérelos aparte para el SHA del nuevo agregado, a partir de datos guardados, antes de ponerlo en servicio. No copie los registros de consultas al origen de los directorios de partida; conserve el presupuesto persistente del despliegue.
