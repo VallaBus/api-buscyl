@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker compose config --quiet
+      - run: docker build -t api-buscyl .
+      # Without a line selection the service makes no origin requests on its own.
+      - name: Check that the image starts
+        run: |
+          docker run -d --init --name api -p 127.0.0.1:3102:3102 api-buscyl
+          curl -fsS --retry 20 --retry-delay 1 --retry-all-errors http://127.0.0.1:3102/v1/health
+      - if: failure()
+        run: docker logs api
