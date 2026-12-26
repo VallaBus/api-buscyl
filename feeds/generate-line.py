@@ -520,22 +520,8 @@ def assemble_date_window(args,line_id,first):
         shutil.rmtree(stage,ignore_errors=True);raise
 
 
-def generate(args):
-    line_id = str(uuid.UUID(args.line))
-    first = dt.date.fromisoformat(args.start_date) if args.start_date else dt.datetime.now(dt.timezone.utc).astimezone(__import__('zoneinfo').ZoneInfo('Europe/Madrid')).date()
-    if args.days < 1 or args.days > 31:
-        raise ValueError('days must be between 1 and 31')
-    work_date=getattr(args,'collect_date',None)
-    if getattr(args,'assemble_dates',False):return assemble_date_window(args,line_id,first)
-    if work_date:
-        work_namespace=require_date_work(args);policy=date_work_policy();work_offset=(dt.date.fromisoformat(work_date)-first).days
-        if not 0<=work_offset<args.days:raise ValueError('Date work target is outside anchor horizon')
-    cache_dir = os.environ.get('LINE_SOURCE_CACHE_DIR', str(Path(args.output) / '.source-cache'))
-    if work_date:cache_dir=str(Path(cache_dir)/('dated-'+work_namespace))
-    edf_work=bool(work_date and os.environ.get('LINE_STATIC_EDF_ENABLED','false')=='true')
-    topology_fn=dated_topology if edf_work else topology
-    lines, routes, stops, operators = [topology_fn(args.base_url, endpoint, cache_dir)
-                                      for endpoint in ('lines', 'routes', 'stops', 'operators')]
+def resolve_line(args, line_id, lines, routes, operators):
+    """Configured line with its operator and routes, or an error."""
     line = next((x for x in lines if x.get('iIdLinea') == line_id), None)
     if not line:
         raise ValueError('line not found')
@@ -554,6 +540,178 @@ def generate(args):
     route_ids = [str(uuid.UUID(x['iIdLineaTrayecto'])) for x in route_list]
     if len(set(route_ids)) != len(route_ids):
         raise ValueError('duplicate route IDs')
+    return line, operator, operator_id, route_list, route_ids
+
+
+def template_settings():
+    """Static mode and, only for templates, the validated local model."""
+    static_mode = os.environ.get('LINE_STATIC_MODE')
+    if static_mode is not None and static_mode not in ('incremental', 'exact', 'template'):
+        raise ValueError('Invalid static mode')
+    mode = ('validated' if static_mode == 'template' else 'exact') if static_mode else os.environ.get('LINE_TEMPLATE_MODE', 'exact')
+    if mode not in ('exact', 'validated'):
+        raise ValueError('Invalid template mode')
+    model, model_hash = {}, None
+    if mode == 'validated':
+        model_path = os.environ.get('LINE_TEMPLATE_MODEL')
+        if not model_path:
+            raise ValueError('Validated mode requires LINE_TEMPLATE_MODEL')
+        raw = Path(model_path).read_bytes()
+        document = json.loads(raw)
+        if document.get('version') != patterns.VERSION or not isinstance(document.get('groups'), dict):
+            raise ValueError('Invalid template model')
+        model, model_hash = document['groups'], hashlib.sha256(raw).hexdigest()
+    return static_mode, mode, model, model_hash
+
+
+def list_settings(static_mode, mode):
+    """How often the official trip lists are checked again."""
+    list_mode = os.environ.get('LINE_LIST_REFRESH_MODE', 'rolling')
+    if list_mode not in ('all', 'rolling'):
+        raise ValueError('Invalid list refresh mode')
+    if static_mode == 'exact' or mode == 'validated':
+        list_mode = 'all'
+    list_days = int(os.environ.get('LINE_LIST_REFRESH_INTERVAL_DAYS', '7'))
+    list_ttl = int(os.environ.get('LINE_LIST_REUSE_SECONDS', str(list_days * 86400)))
+    extra_limit = int(os.environ.get('LINE_LIST_EXTRA_REFRESH_PER_ROUTE', '3'))
+    if not 1 <= list_days <= 7 or not 0 <= list_ttl <= list_days * 86400 or not 0 <= extra_limit <= 7:
+        raise ValueError('Invalid list refresh settings')
+    return list_mode, list_days, list_ttl, extra_limit
+
+
+def cross_date_settings(cross_requested):
+    """Evidence limits of cross-date reuse; any missing one disables it."""
+    cross_values = [os.environ.get('LINE_CROSS_DATE_MAX_AGE_SECONDS', ''),
+                    os.environ.get('LINE_CROSS_DATE_LIST_CACHE_MAX_AGE_SECONDS', ''),
+                    os.environ.get('LINE_CROSS_DATE_MAX_LEAD_DAYS', '')]
+    # Missing or empty configuration never authorizes reuse.
+    cross_enabled = cross_requested and all(v != '' for v in cross_values)
+    cross_ttl, list_admit, max_lead = (int(v or '0') for v in cross_values)
+    if not 0 <= cross_ttl <= 31 * 86400 or not 0 <= list_admit <= 300:
+        raise ValueError('Invalid cross-date evidence TTL')
+    if not 0 <= max_lead <= 30:
+        raise ValueError('Invalid cross-date admission horizon')
+    return cross_enabled and cross_ttl > 0, cross_ttl, list_admit, max_lead
+
+
+def persist_quarantine(quarantine_path, values):
+    temporary = quarantine_path.with_suffix('.tmp')
+    with open(temporary, 'w', encoding='utf8') as f:
+        json.dump(values, f, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temporary, quarantine_path)
+    fd = os.open(quarantine_path.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def repair_cross_dates(args, stage, operator_id, stop_lookup, evidence, cross_by_date, pass_started,
+                       arrival_fetched_at, fetched_at, cross_metrics, incremental_metrics, optimization):
+    # Repair every derived instance of a quarantined key, including earlier dates.
+    for date, inferred in cross_by_date.items():
+        affected = {tid for tid, key in inferred.items() if key in evidence.quarantine}
+        if not affected:
+            continue
+        snapshot_path = stage / (date + '.json')
+        snapshot = json.loads(snapshot_path.read_text(encoding='utf8'))
+        entries = [e for e in snapshot['trips'] if e['trip']['iIdExpedicion'] in affected]
+        for entry in entries:
+            tid = entry['trip']['iIdExpedicion']
+            arrivals, at, status = get(args.base_url, 'arrivals', {'organizationAppId': operator_id,
+                'serviceJourneyAppId': tid, 'date': date}, receipt=True, proof=True)
+            if (not isinstance(arrivals, list) or not arrivals or status not in ('refreshed', 'fresh')
+                    or at is None or at < pass_started):
+                raise ValueError('Cross-date repair failed')
+            entry['arrivals'] = arrivals
+            arrival_fetched_at[date][tid] = at
+            inferred.pop(tid)
+            cross_metrics['repairRequests'] += 1
+            cross_metrics['patternHits'] -= 1
+            incremental_metrics['arrivalRequests'] += 1
+            optimization['arrivalRequests'] += 1
+        used = {a['iIdParada'] for e in snapshot['trips'] for a in e['arrivals']}
+        if not used.issubset(stop_lookup):
+            raise ValueError('Unknown stops in cross-date repair')
+        snapshot['stops'] = [stop_lookup[x] for x in sorted(used)]
+        fetched_at[date] = min((v for v in arrival_fetched_at[date].values() if v is not None), default=None) if not inferred else None
+        snapshot_path.write_text(json.dumps(snapshot, ensure_ascii=False, separators=(',', ':')), encoding='utf8')
+
+
+def repair_templates(args, stage, operator_id, stop_lookup, quarantine, inferred_by_date, generated_dates, optimization):
+    # A later discrepancy invalidates all inferred instances of that group
+    # in this generation, including reused dates. Fetch them before export.
+    for date, groups in inferred_by_date.items():
+        affected = set(tid for key, ids in groups.items() if key in quarantine for tid in ids)
+        if not affected:
+            continue
+        snapshot_path = stage / (date + '.json')
+        snapshot = json.loads(snapshot_path.read_text(encoding='utf8'))
+        for entry in snapshot['trips']:
+            tid = entry['trip']['iIdExpedicion']
+            if tid not in affected:
+                continue
+            route = entry['trip']['iIdLineaTrayecto']
+            arrivals = get(args.base_url, 'arrivals', {'organizationAppId': operator_id,
+                'serviceJourneyAppId': tid, 'date': date})
+            if not isinstance(arrivals, list) or not arrivals:
+                raise ValueError('Exact fallback failed')
+            entry['arrivals'] = arrivals
+            optimization['arrivalRequests'] += 1
+            optimization['repairRequests'] += 1
+            if date in generated_dates:
+                optimization['avoidedRequests'] -= 1
+            else:
+                optimization['reusedRepairRequests'] += 1
+        used = {a['iIdParada'] for entry in snapshot['trips'] for a in entry['arrivals']}
+        if not used.issubset(stop_lookup):
+            raise ValueError('Unknown stops in exact fallback')
+        snapshot['stops'] = [stop_lookup[x] for x in sorted(used)]
+        inferred_by_date[date] = {key: ids for key, ids in groups.items() if key not in quarantine}
+        snapshot_path.write_text(json.dumps(snapshot, ensure_ascii=False, separators=(',', ':')), encoding='utf8')
+
+
+def publish_generation(destination, stage, final):
+    """Switch the line to a validated generation and prune the old ones."""
+    current = destination / 'current'
+    stage.rename(final)
+    pointer = destination / ('.current-' + uuid.uuid4().hex)
+    pointer.symlink_to(Path('generations') / final.name)
+    old_current = current.resolve() if current.is_symlink() else None
+    os.replace(pointer, current)
+    # The generation lock protects publication and pruning. Readers resolve current
+    # before opening files; retain the previous generation for in-flight readers.
+    keep = {final.resolve(), old_current}
+    for entry in final.parent.iterdir():
+        if entry.resolve() in keep or not entry.is_dir() or entry.is_symlink():
+            continue
+        if entry.name.startswith('.') or (entry / 'manifest.json').is_file():
+            if time.time() - entry.stat().st_mtime >= int(os.environ.get('LINE_PRUNE_MIN_AGE_SECONDS', '3600')):
+                try:
+                    shutil.rmtree(entry)
+                except OSError as exc:
+                    print(f'Cleanup deferred: {exc}', file=sys.stderr)
+
+
+def generate(args):
+    line_id = str(uuid.UUID(args.line))
+    first = dt.date.fromisoformat(args.start_date) if args.start_date else dt.datetime.now(dt.timezone.utc).astimezone(__import__('zoneinfo').ZoneInfo('Europe/Madrid')).date()
+    if args.days < 1 or args.days > 31:
+        raise ValueError('days must be between 1 and 31')
+    work_date=getattr(args,'collect_date',None)
+    if getattr(args,'assemble_dates',False):return assemble_date_window(args,line_id,first)
+    if work_date:
+        work_namespace=require_date_work(args);policy=date_work_policy();work_offset=(dt.date.fromisoformat(work_date)-first).days
+        if not 0<=work_offset<args.days:raise ValueError('Date work target is outside anchor horizon')
+    cache_dir = os.environ.get('LINE_SOURCE_CACHE_DIR', str(Path(args.output) / '.source-cache'))
+    if work_date:cache_dir=str(Path(cache_dir)/('dated-'+work_namespace))
+    edf_work=bool(work_date and os.environ.get('LINE_STATIC_EDF_ENABLED','false')=='true')
+    topology_fn=dated_topology if edf_work else topology
+    lines, routes, stops, operators = [topology_fn(args.base_url, endpoint, cache_dir)
+                                      for endpoint in ('lines', 'routes', 'stops', 'operators')]
+    line, operator, operator_id, route_list, route_ids = resolve_line(args, line_id, lines, routes, operators)
     route_lookup = {r['iIdLineaTrayecto']: r for r in route_list}
     stop_lookup = {s['iIdParada']: s for s in stops}
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
@@ -577,22 +735,7 @@ def generate(args):
     optimization = Counter()
     inferred_by_date = {}
     generated_dates = set()
-    static_mode = os.environ.get('LINE_STATIC_MODE')
-    if static_mode is not None and static_mode not in ('incremental', 'exact', 'template'):
-        raise ValueError('Invalid static mode')
-    mode = ('validated' if static_mode == 'template' else 'exact') if static_mode else os.environ.get('LINE_TEMPLATE_MODE', 'exact')
-    if mode not in ('exact', 'validated'):
-        raise ValueError('Invalid template mode')
-    model, model_hash = {}, None
-    if mode == 'validated':
-        model_path = os.environ.get('LINE_TEMPLATE_MODEL')
-        if not model_path:
-            raise ValueError('Validated mode requires LINE_TEMPLATE_MODEL')
-        raw = Path(model_path).read_bytes()
-        document = json.loads(raw)
-        if document.get('version') != patterns.VERSION or not isinstance(document.get('groups'), dict):
-            raise ValueError('Invalid template model')
-        model, model_hash = document['groups'], hashlib.sha256(raw).hexdigest()
+    static_mode, mode, model, model_hash = template_settings()
     quarantine = set()
     fetched_at = {}
     arrival_fetched_at = {}
@@ -609,16 +752,7 @@ def generate(args):
     reuse_seconds = int(os.environ.get('LINE_SNAPSHOT_REUSE_SECONDS', str(refresh_days * 86400)))
     if reuse_seconds < 0:
         raise ValueError('Invalid snapshot reuse TTL')
-    list_mode = os.environ.get('LINE_LIST_REFRESH_MODE', 'rolling')
-    if list_mode not in ('all', 'rolling'):
-        raise ValueError('Invalid list refresh mode')
-    if static_mode == 'exact' or mode == 'validated':
-        list_mode = 'all'
-    list_days = int(os.environ.get('LINE_LIST_REFRESH_INTERVAL_DAYS', '7'))
-    list_ttl = int(os.environ.get('LINE_LIST_REUSE_SECONDS', str(list_days * 86400)))
-    extra_limit = int(os.environ.get('LINE_LIST_EXTRA_REFRESH_PER_ROUTE', '3'))
-    if not 1 <= list_days <= 7 or not 0 <= list_ttl <= list_days * 86400 or not 0 <= extra_limit <= 7:
-        raise ValueError('Invalid list refresh settings')
+    list_mode, list_days, list_ttl, extra_limit = list_settings(static_mode, mode)
     # Changes are a signal for the same route, never an instruction to re-fetch
     # the whole regional network. Extra requests are capped per run and route.
     promoted = set(r for r in previous_manifest.get('listRefreshPending', []) if r in route_ids)
@@ -677,31 +811,9 @@ def generate(args):
             else:
                 checkpoint.metrics['skipped'] += 1
         return data, at, status
-    cross_values = [os.environ.get('LINE_CROSS_DATE_MAX_AGE_SECONDS', ''),
-                    os.environ.get('LINE_CROSS_DATE_LIST_CACHE_MAX_AGE_SECONDS', ''),
-                    os.environ.get('LINE_CROSS_DATE_MAX_LEAD_DAYS', '')]
-    # Missing or empty configuration never authorizes reuse.
-    cross_enabled = cross_requested and all(v != '' for v in cross_values)
-    cross_ttl, list_admit, max_lead = (int(v or '0') for v in cross_values)
-    if not 0 <= cross_ttl <= 31 * 86400 or not 0 <= list_admit <= 300:
-        raise ValueError('Invalid cross-date evidence TTL')
-    if not 0 <= max_lead <= 30:
-        raise ValueError('Invalid cross-date admission horizon')
-    cross_enabled = cross_enabled and cross_ttl > 0
+    cross_enabled, cross_ttl, list_admit, max_lead = cross_date_settings(cross_requested)
     pass_started = time.time()
     quarantine_path = destination / '.cross-date-quarantine.json'
-    def persist_quarantine(values):
-        temporary = quarantine_path.with_suffix('.tmp')
-        with open(temporary, 'w', encoding='utf8') as f:
-            json.dump(values, f, sort_keys=True)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(temporary, quarantine_path)
-        fd = os.open(destination, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
     durable_quarantine = (json.loads(quarantine_path.read_text(encoding='utf8'))
                           if quarantine_path.exists() else {})
     if not isinstance(durable_quarantine, dict):
@@ -739,7 +851,7 @@ def generate(args):
         except (KeyError, TypeError, ValueError, OverflowError):
             if key in evidence.records and key not in evidence.quarantine:
                 evidence.quarantine[key] = {'reason': 'invalid_exact_pattern', 'receipts': [[date, at]]}
-                persist_quarantine(evidence.quarantine)
+                persist_quarantine(quarantine_path, evidence.quarantine)
                 cross_metrics['quarantinedKeys'] += 1
             return
         evidence.now = time.time()
@@ -749,7 +861,7 @@ def generate(args):
         evidence.add(key, date, sig, at, cross_identity(entry['trip'], date))
         if not before and key in evidence.quarantine:
             cross_metrics['quarantinedKeys'] += 1
-            persist_quarantine(evidence.quarantine)
+            persist_quarantine(quarantine_path, evidence.quarantine)
     def list_verified(at, cache):
         now = time.time()
         return (type(at) in (int, float) and 0 <= now-at and cache in ('refreshed', 'fresh')
@@ -924,64 +1036,9 @@ def generate(args):
             print(json.dumps({'lineId':line_id,'dateWork':True,'date':work_date,'published':False}),flush=True);return
         for offset in range(args.days):
             collect_date(offset)
-        # Repair every derived instance of a quarantined key, including earlier dates.
-        for date, inferred in cross_by_date.items():
-            affected = {tid for tid, key in inferred.items() if key in evidence.quarantine}
-            if not affected:
-                continue
-            snapshot_path = stage / (date + '.json')
-            snapshot = json.loads(snapshot_path.read_text(encoding='utf8'))
-            entries = [e for e in snapshot['trips'] if e['trip']['iIdExpedicion'] in affected]
-            for entry in entries:
-                tid = entry['trip']['iIdExpedicion']
-                arrivals, at, status = get(args.base_url, 'arrivals', {'organizationAppId': operator_id,
-                    'serviceJourneyAppId': tid, 'date': date}, receipt=True, proof=True)
-                if (not isinstance(arrivals, list) or not arrivals or status not in ('refreshed', 'fresh')
-                        or at is None or at < pass_started):
-                    raise ValueError('Cross-date repair failed')
-                entry['arrivals'] = arrivals
-                arrival_fetched_at[date][tid] = at
-                inferred.pop(tid)
-                cross_metrics['repairRequests'] += 1
-                cross_metrics['patternHits'] -= 1
-                incremental_metrics['arrivalRequests'] += 1
-                optimization['arrivalRequests'] += 1
-            used = {a['iIdParada'] for e in snapshot['trips'] for a in e['arrivals']}
-            if not used.issubset(stop_lookup):
-                raise ValueError('Unknown stops in cross-date repair')
-            snapshot['stops'] = [stop_lookup[x] for x in sorted(used)]
-            fetched_at[date] = min((v for v in arrival_fetched_at[date].values() if v is not None), default=None) if not inferred else None
-            snapshot_path.write_text(json.dumps(snapshot, ensure_ascii=False, separators=(',', ':')), encoding='utf8')
-        # A later discrepancy invalidates all inferred instances of that group
-        # in this generation, including reused dates. Fetch them before export.
-        for date, groups in inferred_by_date.items():
-            affected = set(tid for key, ids in groups.items() if key in quarantine for tid in ids)
-            if not affected:
-                continue
-            snapshot_path = stage / (date + '.json')
-            snapshot = json.loads(snapshot_path.read_text(encoding='utf8'))
-            for entry in snapshot['trips']:
-                tid = entry['trip']['iIdExpedicion']
-                if tid not in affected:
-                    continue
-                route = entry['trip']['iIdLineaTrayecto']
-                arrivals = get(args.base_url, 'arrivals', {'organizationAppId': operator_id,
-                    'serviceJourneyAppId': tid, 'date': date})
-                if not isinstance(arrivals, list) or not arrivals:
-                    raise ValueError('Exact fallback failed')
-                entry['arrivals'] = arrivals
-                optimization['arrivalRequests'] += 1
-                optimization['repairRequests'] += 1
-                if date in generated_dates:
-                    optimization['avoidedRequests'] -= 1
-                else:
-                    optimization['reusedRepairRequests'] += 1
-            used = {a['iIdParada'] for entry in snapshot['trips'] for a in entry['arrivals']}
-            if not used.issubset(stop_lookup):
-                raise ValueError('Unknown stops in exact fallback')
-            snapshot['stops'] = [stop_lookup[x] for x in sorted(used)]
-            inferred_by_date[date] = {key: ids for key, ids in groups.items() if key not in quarantine}
-            snapshot_path.write_text(json.dumps(snapshot, ensure_ascii=False, separators=(',', ':')), encoding='utf8')
+        repair_cross_dates(args, stage, operator_id, stop_lookup, evidence, cross_by_date, pass_started,
+                           arrival_fetched_at, fetched_at, cross_metrics, incremental_metrics, optimization)
+        repair_templates(args, stage, operator_id, stop_lookup, quarantine, inferred_by_date, generated_dates, optimization)
         # Assemble the ZIP only after all dates and fallbacks have been checked.
         assemble_static(stage, ((first + dt.timedelta(days=offset)).isoformat() for offset in range(args.days)), geometry, stop_lookup, route_lookup)
         optimization['netRequestsSaved'] = optimization['avoidedRequests'] - optimization['reusedRepairRequests']
@@ -997,23 +1054,7 @@ def generate(args):
             manifest['checkpointMetrics'] = dict(checkpoint.metrics)
         (stage / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf8')
         subprocess.run(['node', str(ROOT / 'validate-line.mjs'), str(stage)], check=True)
-        stage.rename(final)
-        pointer = destination / ('.current-' + uuid.uuid4().hex)
-        pointer.symlink_to(Path('generations') / generation_id)
-        old_current = previous.resolve() if previous.is_symlink() else None
-        os.replace(pointer, destination / 'current')
-        # The generation lock protects publication and pruning. Readers resolve current
-        # before opening files; retain the previous generation for in-flight readers.
-        keep = {final.resolve(), old_current}
-        for entry in generations.iterdir():
-            if entry.resolve() in keep or not entry.is_dir() or entry.is_symlink():
-                continue
-            if entry.name.startswith('.') or (entry / 'manifest.json').is_file():
-                if time.time() - entry.stat().st_mtime >= int(os.environ.get('LINE_PRUNE_MIN_AGE_SECONDS', '3600')):
-                    try:
-                        shutil.rmtree(entry)
-                    except OSError as exc:
-                        print(f'Cleanup deferred: {exc}', file=sys.stderr)
+        publish_generation(destination, stage, final)
         print(json.dumps({'lineId': line_id, 'generationId': generation_id, 'totalTrips': sum(x['trips'] for x in counts), 'output': str(final)}, ensure_ascii=False), flush=True)
     except BaseException as exc:
         if checkpoint and isinstance(exc, (ValueError, KeyError, TypeError, AttributeError, IndexError, subprocess.CalledProcessError)):
