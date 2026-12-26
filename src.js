@@ -46,6 +46,27 @@ const specs = {
   estimations: ['estimations', ['routePointAppId'], 'realtime'],
 };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const compatiblePrefix = '/mobileappgatewayserviceapi/api/';
+// Origin routes offered by the compatible API and their cache class.
+const compatibleRoutes = new Map([
+  ['topology/lines', 'static'],
+  ['topology/routes', 'static'],
+  ['topology/stops', 'static'],
+  ['topology/routestops', 'static'],
+  ['topology/version', 'static'],
+  ['cartography/operators', 'static'],
+  ['cartography/provinces', 'static'],
+  ['cartography/municipalities', 'static'],
+  ['cartography/coordinates', 'static'],
+  ['cartography/routeCoordinates', 'static'],
+  ['timetable/routes', 'schedule'],
+  ['timetable/trips', 'schedule'],
+  ['timetable/theoreticalarrivaltimes', 'schedule'],
+  ['estimations', 'realtime'],
+  ['time/zeroTime', 'static'],
+  ['vehiclestatus/vehiclepositions', 'realtime'],
+  ['incident', 'realtime'],
+]);
 // Parameters each known origin route accepts; the compatible API drops the rest.
 const routeParameters = new Map(Object.values(specs).map(([route, names]) => [route, names]));
 const numeric = (name, fallback) => {
@@ -131,6 +152,28 @@ export function proxyFetch(proxyUrl) {
       if (options.body) request.write(options.body);
       request.end();
     });
+}
+// Answers the origin limits that both APIs report alike. False: not one of them.
+function respondOriginLimit(e, res, respond) {
+  if (e.status === 429 && e.code?.startsWith('origin_static_')) {
+    res.setHeader('X-Origin-Admission', 'static_wait');
+    if (e.retryAfter) res.setHeader('Retry-After', e.retryAfter);
+    respond(429, { error: e.code, retryAt: e.resetAt });
+  } else if (e.code === 'origin_access_blocked') {
+    respond(403, { error: e.code });
+  } else if (e.code === 'origin_circuit_open') {
+    res.setHeader('X-Origin-Budget', 'cooldown');
+    res.setHeader('X-Origin-Reset', e.resetAt);
+    respond(503, { error: e.code });
+  } else if (e.code === 'origin_budget_exhausted') {
+    res.setHeader('X-Origin-Budget', 'exhausted');
+    res.setHeader('X-Origin-Reset', e.resetAt);
+    respond(503, { error: e.code, resetAt: e.resetAt });
+  } else if (e.code?.startsWith('origin_') && e.status === 503) {
+    res.setHeader('X-Origin-Budget', 'unavailable');
+    respond(503, { error: e.code });
+  } else return false;
+  return true;
 }
 export function createService({
   getWorkerStatus = () => ({ enabled: features().updates, state: 'not_started', running: false }),
@@ -529,6 +572,334 @@ export function createService({
         })
       : null;
   const rtService = aggregateRT ?? demandRT;
+  // Origin-shaped API: keeps the origin bodies and adds cache headers.
+  async function serveCompatible(req, res, u, respond) {
+    const path = u.pathname.slice(compatiblePrefix.length),
+      kind = compatibleRoutes.get(path);
+    if (!kind) return respond(404, { error: 'not_found' });
+    const expected = ['incident', 'vehiclestatus/vehiclepositions'].includes(path) ? 'POST' : 'GET';
+    if (req.method !== expected) return respond(405, { error: 'method_not_allowed' });
+    if (u.search.length > 4096) return respond(400, { error: 'query_too_large' });
+    const accepted = routeParameters.get(path);
+    if (accepted) {
+      const kept = new URLSearchParams();
+      for (const name of accepted) {
+        const value = u.searchParams.get(name);
+        if (value !== null) kept.set(name, value);
+      }
+      u.search = kept.toString();
+    }
+    let body = '';
+    try {
+      for await (const chunk of req) {
+        body += chunk;
+        if (Buffer.byteLength(body) > 65536) return respond(413, { error: 'body_too_large' });
+      }
+      if (expected === 'POST') JSON.parse(body);
+    } catch {
+      return respond(400, { error: 'invalid_json' });
+    }
+    const key =
+      path === 'estimations' &&
+      expected === 'GET' &&
+      [...u.searchParams].length === 1 &&
+      uuid.test(u.searchParams.get('routePointAppId') || '')
+        ? 'estimations:' + u.searchParams.get('routePointAppId')
+        : JSON.stringify([expected, path, u.search, body]);
+    try {
+      const result = await cached(
+        key,
+        kind,
+        async () => {
+          admitMiss(req);
+          const url = new URL(path, baseUrl.endsWith('/') ? baseUrl : baseUrl + '/');
+          url.search = u.search;
+          const response = await originFetch(url, {
+            method: expected,
+            headers: expected === 'POST' ? { 'content-type': 'application/json' } : {},
+            body: expected === 'POST' ? body : undefined,
+            signal: AbortSignal.timeout(timeout),
+          });
+          const data = await response.json();
+          if (!response.ok) {
+            const err = Error('origin_http_error');
+            err.status = response.status;
+            err.data = data;
+            err.retryAfter = response.headers?.get?.('retry-after');
+            throw err;
+          }
+          return data;
+        },
+        { rememberMissing: true },
+      );
+      res.setHeader('X-Cache-Status', result.meta.cache);
+      res.setHeader('X-Received-At', result.meta.receivedAt);
+      return respond(200, result.data);
+    } catch (e) {
+      if (respondOriginLimit(e, res, respond)) return;
+      if (e.status === 429 && e.retryAfter) res.setHeader('Retry-After', e.retryAfter);
+      if (e.status)
+        return respond(
+          e.status,
+          e.data || {
+            error: e.code || e.message,
+            ...(e.code === 'origin_rate_limited' && e.resetAt ? { retryAt: e.resetAt } : {}),
+          },
+        );
+      return respond(502, { error: 'origin_unavailable' });
+    }
+  }
+  async function serveReady(req, respond) {
+    if (req.method !== 'GET') return respond(405, { error: 'method_not_allowed' });
+    const local = { liveness: 'ok' },
+      scheduler = getWorkerStatus(),
+      budget = originBudget.status();
+    const realtime = { enabled: !!rtService };
+    if (!enabled.aggregate)
+      return respond(503, {
+        local,
+        scheduler,
+        budget,
+        realtime,
+        static: { enabled: false, operational: false, reason: 'aggregate_disabled' },
+      });
+    try {
+      const v = await verifier.current();
+      if (rtService && v.operational) Object.assign(realtime, rtService.status(v.generationId));
+      let progress = null;
+      try {
+        const states = JSON.parse(await readFile(path.join(lineDataDir, '.scheduler-status.json'), 'utf8'));
+        const dates = Object.values(states)
+          .map((x) => Date.parse(x.updatedAt))
+          .filter(Number.isFinite);
+        if (dates.length) progress = new Date(Math.max(...dates)).toISOString();
+      } catch {}
+      return respond(v.operational ? 200 : 503, {
+        local,
+        scheduler: { ...scheduler, lastPassAt: progress },
+        budget,
+        realtime,
+        static: {
+          ...aggregateSummary(v),
+          reason: v.operational
+            ? null
+            : v.status === 'not_yet_valid'
+              ? 'coverage_not_started'
+              : 'coverage_expired',
+        },
+      });
+    } catch {
+      return respond(503, {
+        local,
+        scheduler,
+        budget,
+        realtime,
+        static: { enabled: true, operational: false, verified: false, reason: 'aggregate_unavailable' },
+      });
+    }
+  }
+  async function serveGtfsStatus(req, respond) {
+    if (req.method !== 'GET') return respond(405, { error: 'method_not_allowed' });
+    try {
+      const optional = async (name) => {
+        try {
+          return JSON.parse(await readFile(path.join(lineDataDir, name), 'utf8'));
+        } catch (error) {
+          if (error.code === 'ENOENT') return null;
+          throw error;
+        }
+      };
+      const [lines, coverage, cooldown, blocked, selectionState, edfProgress] = await Promise.all([
+        optional('.scheduler-status.json'),
+        optional('.coverage.json'),
+        optional('.origin-cooldown.json'),
+        optional('.origin-blocked.json'),
+        optional('.selection-status.json'),
+        optional('.static-edf-status.json'),
+      ]);
+      const today = new Intl.DateTimeFormat('sv-SE', {
+        timeZone: 'Europe/Madrid',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(new Date(now()));
+      let chosen = null,
+        invalidSelection = false;
+      try {
+        chosen = selection();
+      } catch {
+        invalidSelection = true;
+      }
+      let ids = null;
+      try {
+        ids = await configuredIds();
+      } catch {}
+      const allowed = new Set(ids || []),
+        known = Array.isArray(coverage) ? coverage.filter((x) => allowed.has(x.lineId)) : [];
+      const currentLines = Object.fromEntries(Object.entries(lines || {}).filter(([id]) => allowed.has(id)));
+      const currentSelection =
+        !invalidSelection &&
+        chosen !== null &&
+        JSON.stringify(selectionState?.selection) === JSON.stringify(chosen)
+          ? selectionState
+          : null;
+      const updated = Object.values(currentLines).filter(
+        (x) => x?.date === today && x?.status === 'published',
+      ).length;
+      const ready = known.filter(
+        (x) => x.dateFrom <= today && x.dateTo >= today && !x.missingDates?.includes(today),
+      ).length;
+      const expired = known.filter((x) => x.dateTo && x.dateTo < today).length;
+      const expected =
+        ids?.length ??
+        (Array.isArray(chosen) ? chosen.length : chosen === 'all' || invalidSelection ? null : 0);
+      return respond(200, {
+        version: API_VERSION,
+        schedulerEnabled: enabled.updates,
+        lines: currentLines,
+        coverage: known,
+        progress: {
+          expected,
+          ready,
+          expired,
+          unknown: expected === null ? null : Math.max(0, expected - ready - expired),
+          updatedToday: updated,
+          remainingToday: expected === null ? null : Math.max(0, expected - updated),
+        },
+        cooldownUntil: cooldown?.until || null,
+        accessBlocked: Boolean(blocked) || originBudget.status().blocked,
+        selection: currentSelection,
+        selectionInvalid: invalidSelection,
+        ...(process.env.LINE_STATIC_EDF_ENABLED === 'true' && edfProgress ? { edfProgress } : {}),
+        originBudget: originBudget.status(),
+      });
+    } catch {
+      return respond(503, { error: 'status_unavailable' });
+    }
+  }
+  async function serveLineFeed(req, res, u, respond) {
+    if (req.method !== 'GET') return respond(405, { error: 'method_not_allowed' });
+    const match = u.pathname.match(
+      /^\/gtfs\/lines\/([0-9a-f-]+)\/(gtfs-static\.zip|trip-updates|vehicle-positions|diagnostics)$/i,
+    );
+    if (!match) return respond(404, { error: 'not_found' });
+    try {
+      if (enabled.rtMode === 'demand' && match[2] !== 'gtfs-static.zip') {
+        if (!demandRT) return respond(404, { error: 'realtime_demand_disabled' });
+        if (match[2] === 'diagnostics') return respond(200, demandRT.status());
+        return demandRT.serve(req, res, match[2], respond, match[1]);
+      }
+      const { feed, directory } = await getLineFeed(match[1]);
+      if (match[2] !== 'gtfs-static.zip') return feed.serve(req, res, match[2]);
+      const file = path.join(directory, 'gtfs-static.zip');
+      const info = await stat(file);
+      // Published generations are immutable, so directory and file identify the bytes.
+      const etag = `"${path.basename(directory)}-${info.size}-${Math.trunc(info.mtimeMs)}"`;
+      const headers = { etag, 'cache-control': 'no-cache' };
+      if (matchesEtag(req.headers['if-none-match'], etag)) {
+        res.writeHead(304, headers);
+        return res.end();
+      }
+      res.writeHead(200, { ...headers, 'content-type': 'application/zip', 'content-length': info.size });
+      const stream = createReadStream(file);
+      stream.on('error', () => res.destroy());
+      res.on('close', () => stream.destroy());
+      return stream.pipe(res);
+    } catch (error) {
+      return respond(error.code === 'ENOENT' ? 404 : 503, { error: 'line_unavailable' });
+    }
+  }
+  async function servePositions(req, u, respond) {
+    const ids = (u.searchParams.get('routeIds') || '').split(',').filter(Boolean);
+    if (ids.length === 0 || ids.length > 50 || ids.some((x) => !uuid.test(x)))
+      return respond(400, { error: 'Invalid routeIds' });
+    const sorted = [...new Set(ids)].sort();
+    const result = await positionsFor(sorted, undefined, () => admitMiss(req));
+    const observedAt = Date.parse(result.meta.receivedAt),
+      present = new Set();
+    if (!result.data || typeof result.data !== 'object' || Array.isArray(result.data))
+      throw Error('Invalid origin response');
+    for (const route of sorted) {
+      const list = result.data[route] || [];
+      if (!Array.isArray(list)) throw Error('Invalid origin response');
+      for (const vehicle of list) {
+        if (
+          !vehicle ||
+          !vehicle.sCostado ||
+          !Number.isFinite(vehicle.dLat) ||
+          !Number.isFinite(vehicle.dLong)
+        )
+          continue;
+        const key = String(vehicle.sCostado);
+        present.add(key);
+        const old = vehicles.get(key);
+        if (!old || observedAt >= old.lastSeen) {
+          vehicles.delete(key);
+          vehicles.set(key, { route, vehicle, lastSeen: observedAt });
+        }
+      }
+    }
+    for (const [key, value] of vehicles)
+      if (now() - value.lastSeen > vehicleRetentionMs) vehicles.delete(key);
+    while (vehicles.size > maxEntries) vehicles.delete(vehicles.keys().next().value);
+    const selected = {},
+      observations = {};
+    for (const [key, value] of vehicles) {
+      if (!sorted.includes(value.route)) continue;
+      (selected[value.route] ??= []).push(value.vehicle);
+      observations[key] = {
+        lastReceivedAt: new Date(value.lastSeen).toISOString(),
+        confirmedInResponse: present.has(key) && result.meta.cache !== 'stale',
+      };
+    }
+    return respond(200, {
+      data: selected,
+      meta: {
+        ...result.meta,
+        positionMeasuredAt: null,
+        coverage: 'unknown',
+        filter: 'local',
+        vehicles: observations,
+      },
+    });
+  }
+  // Normalized API: answers {data, meta}.
+  async function serveQuery(req, res, u, respond) {
+    const name = u.pathname.split('/').filter(Boolean).join('/');
+    try {
+      if (name === 'positions') return await servePositions(req, u, respond);
+      const checked = validate(name, u.searchParams);
+      if (!checked) return respond(404, { error: 'not_found' });
+      const { spec, p } = checked;
+      const result = await cached(
+        name === 'estimations' ? 'estimations:' + p.routePointAppId : name + ':' + JSON.stringify(p),
+        spec[2],
+        () => {
+          admitMiss(req);
+          return upstream(spec[0], p);
+        },
+        { rememberMissing: true },
+      );
+      return respond(200, result);
+    } catch (e) {
+      if (e.message.startsWith('Invalid ')) return respond(400, { error: e.message });
+      if (e.code === 'client_rate_limited') {
+        res.setHeader('Retry-After', e.retryAfter);
+        return respond(429, { error: e.code });
+      }
+      console.error('Origin request failed:', e.message);
+      if (respondOriginLimit(e, res, respond)) return;
+      if (e.status === 401 || e.status === 403) return respond(e.status, { error: 'origin_access_rejected' });
+      if (e.status === 429) {
+        if (e.retryAfter) res.setHeader('Retry-After', e.retryAfter);
+        return respond(429, {
+          error: 'origin_rate_limited',
+          ...(e.code === 'origin_rate_limited' && e.resetAt ? { retryAt: e.resetAt } : {}),
+        });
+      }
+      return respond(502, { error: 'origin_unavailable' });
+    }
+  }
   const handle = async (req, res) => {
     const respond = (code, data) => {
       res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
@@ -541,129 +912,8 @@ export function createService({
       return respond(400, { error: 'invalid_url' });
     }
     if (u.pathname.startsWith('/v1/')) u.pathname = u.pathname.slice(3);
-    const compatible = new Map([
-      ['topology/lines', 'static'],
-      ['topology/routes', 'static'],
-      ['topology/stops', 'static'],
-      ['topology/routestops', 'static'],
-      ['topology/version', 'static'],
-      ['cartography/operators', 'static'],
-      ['cartography/provinces', 'static'],
-      ['cartography/municipalities', 'static'],
-      ['cartography/coordinates', 'static'],
-      ['cartography/routeCoordinates', 'static'],
-      ['timetable/routes', 'schedule'],
-      ['timetable/trips', 'schedule'],
-      ['timetable/theoreticalarrivaltimes', 'schedule'],
-      ['estimations', 'realtime'],
-      ['time/zeroTime', 'static'],
-      ['vehiclestatus/vehiclepositions', 'realtime'],
-      ['incident', 'realtime'],
-    ]);
     if (answerCors(req, res)) return;
-    const prefix = '/mobileappgatewayserviceapi/api/';
-    if (u.pathname.startsWith(prefix)) {
-      const path = u.pathname.slice(prefix.length),
-        kind = compatible.get(path);
-      if (!kind) return respond(404, { error: 'not_found' });
-      const expected = ['incident', 'vehiclestatus/vehiclepositions'].includes(path) ? 'POST' : 'GET';
-      if (req.method !== expected) return respond(405, { error: 'method_not_allowed' });
-      if (u.search.length > 4096) return respond(400, { error: 'query_too_large' });
-      const accepted = routeParameters.get(path);
-      if (accepted) {
-        const kept = new URLSearchParams();
-        for (const name of accepted) {
-          const value = u.searchParams.get(name);
-          if (value !== null) kept.set(name, value);
-        }
-        u.search = kept.toString();
-      }
-      let body = '';
-      try {
-        for await (const chunk of req) {
-          body += chunk;
-          if (Buffer.byteLength(body) > 65536) return respond(413, { error: 'body_too_large' });
-        }
-        if (expected === 'POST') JSON.parse(body);
-      } catch {
-        return respond(400, { error: 'invalid_json' });
-      }
-      const key =
-        path === 'estimations' &&
-        expected === 'GET' &&
-        [...u.searchParams].length === 1 &&
-        uuid.test(u.searchParams.get('routePointAppId') || '')
-          ? 'estimations:' + u.searchParams.get('routePointAppId')
-          : JSON.stringify([expected, path, u.search, body]);
-      try {
-        const result = await cached(
-          key,
-          kind,
-          async () => {
-            admitMiss(req);
-            const url = new URL(path, baseUrl.endsWith('/') ? baseUrl : baseUrl + '/');
-            url.search = u.search;
-            const response = await originFetch(url, {
-              method: expected,
-              headers: expected === 'POST' ? { 'content-type': 'application/json' } : {},
-              body: expected === 'POST' ? body : undefined,
-              signal: AbortSignal.timeout(timeout),
-            });
-            const data = await response.json();
-            if (!response.ok) {
-              const err = Error('origin_http_error');
-              err.status = response.status;
-              err.data = data;
-              err.retryAfter = response.headers?.get?.('retry-after');
-              throw err;
-            }
-            return data;
-          },
-          { rememberMissing: true },
-        );
-        res.setHeader('X-Cache-Status', result.meta.cache);
-        res.setHeader('X-Received-At', result.meta.receivedAt);
-        return respond(200, result.data);
-      } catch (e) {
-        if (e.status === 429 && e.code?.startsWith('origin_static_')) {
-          res.setHeader('X-Origin-Admission', 'static_wait');
-          if (e.retryAfter) res.setHeader('Retry-After', e.retryAfter);
-          return respond(429, { error: e.code, retryAt: e.resetAt });
-        }
-        if (e.code === 'origin_circuit_open') {
-          res.setHeader('X-Origin-Budget', 'cooldown');
-          res.setHeader('X-Origin-Reset', e.resetAt);
-          return respond(503, { error: e.code });
-        }
-        if (e.status === 429 && e.retryAfter) res.setHeader('Retry-After', e.retryAfter);
-        if (
-          e.code?.startsWith('origin_') &&
-          e.status === 503 &&
-          e.code !== 'origin_budget_exhausted' &&
-          e.code !== 'origin_access_blocked'
-        ) {
-          res.setHeader('X-Origin-Budget', 'unavailable');
-          return respond(503, { error: e.code });
-        }
-        if (e.code === 'origin_access_blocked') {
-          return respond(403, { error: e.code });
-        }
-        if (e.code === 'origin_budget_exhausted') {
-          res.setHeader('X-Origin-Budget', 'exhausted');
-          res.setHeader('X-Origin-Reset', e.resetAt);
-          return respond(503, { error: e.code, resetAt: e.resetAt });
-        }
-        if (e.status)
-          return respond(
-            e.status,
-            e.data || {
-              error: e.code || e.message,
-              ...(e.code === 'origin_rate_limited' && e.resetAt ? { retryAt: e.resetAt } : {}),
-            },
-          );
-        return respond(502, { error: 'origin_unavailable' });
-      }
-    }
+    if (u.pathname.startsWith(compatiblePrefix)) return serveCompatible(req, res, u, respond);
     // Preserve the generic line-feed URL used by existing clients.
     if (u.pathname.startsWith('/experimental/lines/'))
       u.pathname = u.pathname.replace('/experimental/lines/', '/gtfs/lines/');
@@ -697,281 +947,12 @@ export function createService({
     if (u.pathname === '/gtfs/aggregate/status' || u.pathname === '/gtfs/aggregate/gtfs-static.zip') {
       return serveAggregateStatic(req, res, u.pathname, { lineDataDir, respond, verifier });
     }
-    if (u.pathname === '/ready') {
-      if (req.method !== 'GET') return respond(405, { error: 'method_not_allowed' });
-      const local = { liveness: 'ok' },
-        scheduler = getWorkerStatus(),
-        budget = originBudget.status();
-      const realtime = { enabled: !!rtService };
-      if (!enabled.aggregate)
-        return respond(503, {
-          local,
-          scheduler,
-          budget,
-          realtime,
-          static: { enabled: false, operational: false, reason: 'aggregate_disabled' },
-        });
-      try {
-        const v = await verifier.current();
-        if (rtService && v.operational) Object.assign(realtime, rtService.status(v.generationId));
-        let progress = null;
-        try {
-          const states = JSON.parse(await readFile(path.join(lineDataDir, '.scheduler-status.json'), 'utf8'));
-          const dates = Object.values(states)
-            .map((x) => Date.parse(x.updatedAt))
-            .filter(Number.isFinite);
-          if (dates.length) progress = new Date(Math.max(...dates)).toISOString();
-        } catch {}
-        return respond(v.operational ? 200 : 503, {
-          local,
-          scheduler: { ...scheduler, lastPassAt: progress },
-          budget,
-          realtime,
-          static: {
-            ...aggregateSummary(v),
-            reason: v.operational
-              ? null
-              : v.status === 'not_yet_valid'
-                ? 'coverage_not_started'
-                : 'coverage_expired',
-          },
-        });
-      } catch {
-        return respond(503, {
-          local,
-          scheduler,
-          budget,
-          realtime,
-          static: { enabled: true, operational: false, verified: false, reason: 'aggregate_unavailable' },
-        });
-      }
-    }
-    if (u.pathname === '/gtfs/status') {
-      if (req.method !== 'GET') return respond(405, { error: 'method_not_allowed' });
-      try {
-        const optional = async (name) => {
-          try {
-            return JSON.parse(await readFile(path.join(lineDataDir, name), 'utf8'));
-          } catch (error) {
-            if (error.code === 'ENOENT') return null;
-            throw error;
-          }
-        };
-        const [lines, coverage, cooldown, blocked, selectionState, edfProgress] = await Promise.all([
-          optional('.scheduler-status.json'),
-          optional('.coverage.json'),
-          optional('.origin-cooldown.json'),
-          optional('.origin-blocked.json'),
-          optional('.selection-status.json'),
-          optional('.static-edf-status.json'),
-        ]);
-        const today = new Intl.DateTimeFormat('sv-SE', {
-          timeZone: 'Europe/Madrid',
-          year: 'numeric',
-          month: '2-digit',
-          day: '2-digit',
-        }).format(new Date(now()));
-        let chosen = null,
-          invalidSelection = false;
-        try {
-          chosen = selection();
-        } catch {
-          invalidSelection = true;
-        }
-        let ids = null;
-        try {
-          ids = await configuredIds();
-        } catch {}
-        const allowed = new Set(ids || []),
-          known = Array.isArray(coverage) ? coverage.filter((x) => allowed.has(x.lineId)) : [];
-        const currentLines = Object.fromEntries(
-          Object.entries(lines || {}).filter(([id]) => allowed.has(id)),
-        );
-        const currentSelection =
-          !invalidSelection &&
-          chosen !== null &&
-          JSON.stringify(selectionState?.selection) === JSON.stringify(chosen)
-            ? selectionState
-            : null;
-        const updated = Object.values(currentLines).filter(
-          (x) => x?.date === today && x?.status === 'published',
-        ).length;
-        const ready = known.filter(
-          (x) => x.dateFrom <= today && x.dateTo >= today && !x.missingDates?.includes(today),
-        ).length;
-        const expired = known.filter((x) => x.dateTo && x.dateTo < today).length;
-        const expected =
-          ids?.length ??
-          (Array.isArray(chosen) ? chosen.length : chosen === 'all' || invalidSelection ? null : 0);
-        return respond(200, {
-          version: API_VERSION,
-          schedulerEnabled: enabled.updates,
-          lines: currentLines,
-          coverage: known,
-          progress: {
-            expected,
-            ready,
-            expired,
-            unknown: expected === null ? null : Math.max(0, expected - ready - expired),
-            updatedToday: updated,
-            remainingToday: expected === null ? null : Math.max(0, expected - updated),
-          },
-          cooldownUntil: cooldown?.until || null,
-          accessBlocked: Boolean(blocked) || originBudget.status().blocked,
-          selection: currentSelection,
-          selectionInvalid: invalidSelection,
-          ...(process.env.LINE_STATIC_EDF_ENABLED === 'true' && edfProgress ? { edfProgress } : {}),
-          originBudget: originBudget.status(),
-        });
-      } catch {
-        return respond(503, { error: 'status_unavailable' });
-      }
-    }
-    if (u.pathname.startsWith('/gtfs/lines/')) {
-      if (req.method !== 'GET') return respond(405, { error: 'method_not_allowed' });
-      const match = u.pathname.match(
-        /^\/gtfs\/lines\/([0-9a-f-]+)\/(gtfs-static\.zip|trip-updates|vehicle-positions|diagnostics)$/i,
-      );
-      if (!match) return respond(404, { error: 'not_found' });
-      try {
-        if (enabled.rtMode === 'demand' && match[2] !== 'gtfs-static.zip') {
-          if (!demandRT) return respond(404, { error: 'realtime_demand_disabled' });
-          if (match[2] === 'diagnostics') return respond(200, demandRT.status());
-          return demandRT.serve(req, res, match[2], respond, match[1]);
-        }
-        const { feed, directory } = await getLineFeed(match[1]);
-        if (match[2] !== 'gtfs-static.zip') return feed.serve(req, res, match[2]);
-        const file = path.join(directory, 'gtfs-static.zip');
-        const info = await stat(file);
-        // Published generations are immutable, so directory and file identify the bytes.
-        const etag = `"${path.basename(directory)}-${info.size}-${Math.trunc(info.mtimeMs)}"`;
-        const headers = { etag, 'cache-control': 'no-cache' };
-        if (matchesEtag(req.headers['if-none-match'], etag)) {
-          res.writeHead(304, headers);
-          return res.end();
-        }
-        res.writeHead(200, { ...headers, 'content-type': 'application/zip', 'content-length': info.size });
-        const stream = createReadStream(file);
-        stream.on('error', () => res.destroy());
-        res.on('close', () => stream.destroy());
-        return stream.pipe(res);
-      } catch (error) {
-        return respond(error.code === 'ENOENT' ? 404 : 503, { error: 'line_unavailable' });
-      }
-    }
+    if (u.pathname === '/ready') return serveReady(req, respond);
+    if (u.pathname === '/gtfs/status') return serveGtfsStatus(req, respond);
+    if (u.pathname.startsWith('/gtfs/lines/')) return serveLineFeed(req, res, u, respond);
     if (req.method !== 'GET') return respond(405, { error: 'method_not_allowed' });
     if (u.pathname === '/health') return respond(200, { status: 'ok', version: API_VERSION });
-    const name = u.pathname.split('/').filter(Boolean).join('/');
-    try {
-      if (name === 'positions') {
-        const ids = (u.searchParams.get('routeIds') || '').split(',').filter(Boolean);
-        if (ids.length === 0 || ids.length > 50 || ids.some((x) => !uuid.test(x)))
-          return respond(400, { error: 'Invalid routeIds' });
-        const sorted = [...new Set(ids)].sort();
-        const result = await positionsFor(sorted, undefined, () => admitMiss(req));
-        const observedAt = Date.parse(result.meta.receivedAt),
-          present = new Set();
-        if (!result.data || typeof result.data !== 'object' || Array.isArray(result.data))
-          throw Error('Invalid origin response');
-        for (const route of sorted) {
-          const list = result.data[route] || [];
-          if (!Array.isArray(list)) throw Error('Invalid origin response');
-          for (const vehicle of list) {
-            if (
-              !vehicle ||
-              !vehicle.sCostado ||
-              !Number.isFinite(vehicle.dLat) ||
-              !Number.isFinite(vehicle.dLong)
-            )
-              continue;
-            const key = String(vehicle.sCostado);
-            present.add(key);
-            const old = vehicles.get(key);
-            if (!old || observedAt >= old.lastSeen) {
-              vehicles.delete(key);
-              vehicles.set(key, { route, vehicle, lastSeen: observedAt });
-            }
-          }
-        }
-        for (const [key, value] of vehicles)
-          if (now() - value.lastSeen > vehicleRetentionMs) vehicles.delete(key);
-        while (vehicles.size > maxEntries) vehicles.delete(vehicles.keys().next().value);
-        const selected = {},
-          observations = {};
-        for (const [key, value] of vehicles) {
-          if (!sorted.includes(value.route)) continue;
-          (selected[value.route] ??= []).push(value.vehicle);
-          observations[key] = {
-            lastReceivedAt: new Date(value.lastSeen).toISOString(),
-            confirmedInResponse: present.has(key) && result.meta.cache !== 'stale',
-          };
-        }
-        return respond(200, {
-          data: selected,
-          meta: {
-            ...result.meta,
-            positionMeasuredAt: null,
-            coverage: 'unknown',
-            filter: 'local',
-            vehicles: observations,
-          },
-        });
-      }
-      const checked = validate(name, u.searchParams);
-      if (!checked) return respond(404, { error: 'not_found' });
-      const { spec, p } = checked;
-      const result = await cached(
-        name === 'estimations' ? 'estimations:' + p.routePointAppId : name + ':' + JSON.stringify(p),
-        spec[2],
-        () => {
-          admitMiss(req);
-          return upstream(spec[0], p);
-        },
-        { rememberMissing: true },
-      );
-      return respond(200, result);
-    } catch (e) {
-      if (e.message.startsWith('Invalid ')) return respond(400, { error: e.message });
-      if (e.code === 'client_rate_limited') {
-        res.setHeader('Retry-After', e.retryAfter);
-        return respond(429, { error: e.code });
-      }
-      console.error('Origin request failed:', e.message);
-      if (e.code === 'origin_circuit_open') {
-        res.setHeader('X-Origin-Budget', 'cooldown');
-        res.setHeader('X-Origin-Reset', e.resetAt);
-        return respond(503, { error: e.code });
-      }
-      if (
-        e.code?.startsWith('origin_') &&
-        e.status === 503 &&
-        e.code !== 'origin_budget_exhausted' &&
-        e.code !== 'origin_access_blocked'
-      ) {
-        res.setHeader('X-Origin-Budget', 'unavailable');
-        return respond(503, { error: e.code });
-      }
-      if (e.code === 'origin_access_blocked') return respond(403, { error: e.code });
-      if (e.code === 'origin_budget_exhausted') {
-        res.setHeader('X-Origin-Budget', 'exhausted');
-        res.setHeader('X-Origin-Reset', e.resetAt);
-        return respond(503, { error: e.code, resetAt: e.resetAt });
-      }
-      if (e.status === 401 || e.status === 403) return respond(e.status, { error: 'origin_access_rejected' });
-      if (e.status === 429 && e.code?.startsWith('origin_static_')) {
-        res.setHeader('X-Origin-Admission', 'static_wait');
-        if (e.retryAfter) res.setHeader('Retry-After', e.retryAfter);
-        return respond(429, { error: e.code, retryAt: e.resetAt });
-      }
-      if (e.status === 429) {
-        if (e.retryAfter) res.setHeader('Retry-After', e.retryAfter);
-        return respond(429, {
-          error: 'origin_rate_limited',
-          ...(e.code === 'origin_rate_limited' && e.resetAt ? { retryAt: e.resetAt } : {}),
-        });
-      }
-      return respond(502, { error: 'origin_unavailable' });
-    }
+    return serveQuery(req, res, u, respond);
   };
   // An unexpected failure ends one request, never the process.
   const server = http.createServer((req, res) => {
