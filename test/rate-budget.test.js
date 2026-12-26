@@ -130,3 +130,79 @@ test('direct HTTP transient rate denial exposes Retry-After and telemetry, not a
   const status=await fetch(main+'/gtfs/status').then(r=>r.json());assert.equal(status.originBudget.mode,'rate');assert.equal(status.originBudget.resetAt,null);assert.equal(status.originBudget.counts.total,1);assert.equal(typeof status.originBudget.rate.nextAvailableAt,'string');
  }finally{app.closeAllConnections();await new Promise(r=>app.close(r));b.close();await delay();await rm(directory,{recursive:true,force:true});}
 });
+
+test('experimental static lane uses same tokens, preserves two RT tokens, source window and durable physical counters',async()=>{
+ const night=Date.parse('2026-03-28T02:00:00Z');const f=await fixture({ORIGIN_STATIC_RATE_ENABLED:'true',ORIGIN_STATIC_RATE_START_HOUR:'0',ORIGIN_STATIC_RATE_END_HOUR:'6'},night);
+ try{await f.b.start();f.advance(60000);await f.b.fetch(url('timetable/trips'),{},f.fetch);await f.b.fetch(url('topology/stops'),{},f.fetch);
+  assert.deepEqual(f.b.status().counts,{static:2,realtime:0,total:2});assert.equal(f.b.status().rate.minute.tokens,2);assert.equal(f.b.status().auxiliary.count,0);
+  await assert.rejects(f.b.fetch(url('timetable/theoreticalarrivaltimes'),{},f.fetch),code('origin_static_rate_limited'));
+  await f.b.fetch(url('estimations'),{},f.fetch);await f.b.fetch(url('estimations'),{},f.fetch);assert.equal(f.b.status().counts.total,4);
+  await f.restart();assert.equal(f.b.status().rate.minute.tokens,0);assert.equal(f.b.status().counts.static,2);
+  f.set(Date.parse('2026-03-28T06:00:00Z'));await assert.rejects(f.b.fetch(url('timetable/trips'),{},f.fetch),code('origin_static_window_closed'));assert.equal(f.calls,4);
+  await f.b.fetch(url('estimations'),{},f.fetch);assert.equal(f.calls,5);
+ }finally{await f.close();}
+});
+test('static lane never queues while normal or aux transport active, and provider429 blocks both lanes',async()=>{
+ const f=await fixture({ORIGIN_STATIC_RATE_ENABLED:'true'},Date.parse('2026-03-28T02:00:00Z'));
+ try{await f.b.start();f.advance(60000);let start,release;const started=new Promise(r=>start=r);
+  const aux=f.b.fetch(url('estimations'),{},async()=>{start();await new Promise(r=>release=r);return reply();},'auxiliary');await started;
+  await assert.rejects(f.b.fetch(url('timetable/trips'),{},f.fetch),code('origin_static_priority'));release();await aux;
+  await f.b.fetch(url('timetable/trips'),{},async()=>reply(429,{'retry-after':'90'}));assert.equal(f.b.status().counts.static,1);
+  await assert.rejects(f.b.fetch(url('estimations'),{},f.fetch),code('origin_cooldown'));await assert.rejects(f.b.fetch(url('timetable/trips'),{},f.fetch),code('origin_cooldown'));assert.equal(f.calls,0);
+  f.advance(90000);await f.b.fetch(url('timetable/trips'),{},async()=>reply(403));await f.restart();await assert.rejects(f.b.fetch(url('estimations'),{},f.fetch),code('origin_access_blocked'));
+ }finally{await f.close();}
+});
+test('static waiting for global spacing yields immediately (no queue or physical debit)',async()=>{
+ const f=await fixture({ORIGIN_STATIC_RATE_ENABLED:'true',ORIGIN_MIN_INTERVAL_MS:'1000'},Date.parse('2026-03-28T02:00:00Z'));
+ try{await f.b.start();f.advance(60000);await f.b.fetch(url('estimations'),{},f.fetch);
+  await assert.rejects(f.b.fetch(url('timetable/trips'),{},f.fetch),code('origin_static_priority'));assert.equal(f.calls,1);assert.equal(f.b.status().counts.static,0);
+  f.advance(1000);await f.b.fetch(url('timetable/trips'),{},f.fetch);assert.equal(f.calls,2);
+ }finally{await f.close();}
+});
+
+test('HTTP local static wait is distinguishable from physical supplier 429 and never renews receipt',async()=>{
+ const {createService}=await import('../src.js');const directory=await mkdtemp(path.join(tmpdir(),'static-rate-http-'));let t=Date.parse('2026-03-28T02:00:00Z'),calls=0;
+ const b=createOriginBudget({directory,env:{...env,ORIGIN_STATIC_RATE_ENABLED:'true'},now:()=>t});const app=createService({originBudget:b,now:()=>t,ttl:{static:0,schedule:0,realtime:0},fetchFn:async()=>{calls++;return{...reply(429,{'retry-after':'90'}),json:async()=>({})};}});
+ await b.start();await new Promise((resolve,reject)=>{app.once('error',reject);app.listen(0,'127.0.0.1',resolve);});const main='http://127.0.0.1:'+app.address().port;
+ try{const denied=await fetch(main+'/lines');assert.equal(denied.status,429);assert.equal(denied.headers.get('X-Origin-Admission'),'static_wait');assert.equal((await denied.json()).error,'origin_static_rate_limited');assert.equal(calls,0);assert.equal(b.status().cooldownUntil,null);
+  t+=60000;const physical=await fetch(main+'/lines');assert.equal(physical.status,429);assert.equal(physical.headers.get('X-Origin-Admission'),null);assert.equal(calls,1);assert.equal(b.status().cooldownUntil,t+90000);
+ }finally{app.closeAllConnections();await new Promise(r=>app.close(r));b.close();await delay();await rm(directory,{recursive:true,force:true});}
+});
+
+const ADAPT_ID='a'.repeat(64);
+const adaptiveEnv={ORIGIN_STATIC_RATE_ENABLED:'true',ORIGIN_STATIC_RATE_START_HOUR:'0',ORIGIN_STATIC_RATE_END_HOUR:'10',LINE_STATIC_EDF_ADAPTIVE_ENABLED:'true',LINE_STATIC_EDF_ADAPTIVE_POLICY_IDENTITY:ADAPT_ID};
+const canonicalAdaptive=x=>Array.isArray(x)?x.map(canonicalAdaptive):x&&typeof x==='object'?Object.fromEntries(Object.keys(x).sort().map(k=>[k,canonicalAdaptive(x[k])])):x;
+async function adaptiveWrite(dir,name,payload){const {createHash}=await import('node:crypto');await writeFile(path.join(dir,name),JSON.stringify({version:1,payload,sha256:createHash('sha256').update(JSON.stringify(canonicalAdaptive(payload))).digest('hex')}));}
+async function adaptiveState(f,completed=false){await adaptiveWrite(f.directory,'.static-adaptive-initialized.json',{identity:ADAPT_ID,initializedAt:f.now});await adaptiveWrite(f.directory,'.static-adaptive-state.json',{identity:ADAPT_ID,completed,...(completed?{completedAt:f.now,witness:{generationId:'a'.repeat(20),sha256:'b'.repeat(64),dateFrom:'2026-03-28',dateTo:'2026-04-27'}}:{})});}
+async function adaptivePermit(f,phase,endHour,override={}){await adaptiveWrite(f.directory,'.static-adaptive-permit.json',{identity:ADAPT_ID,day:'2026-03-28',phase,endHour,issuedAt:f.now,expiresAt:f.now+90000,...override});}
+test('adaptive static permit independently bound to configuration, state, Madrid day and short lease; RT remains independent',async()=>{
+ const f=await fixture(adaptiveEnv,Date.parse('2026-03-28T04:00:00Z'));try{await f.b.start();f.advance(60000);
+  assert.equal(f.b.status().staticRate.configuredWindowOpen,true);assert.equal(f.b.status().staticRate.windowOpen,false);
+  await assert.rejects(f.b.fetch(url('timetable/trips'),{},f.fetch),code('origin_static_window_closed'));assert.equal(f.calls,0);await f.b.fetch(url('estimations'),{},f.fetch);assert.equal(f.calls,1);
+  await adaptiveState(f);await adaptivePermit(f,'bootstrap',10,{identity:'x'.repeat(64)});await assert.rejects(f.b.fetch(url('timetable/trips'),{},f.fetch),code('origin_static_window_closed'));
+  await adaptivePermit(f,'bootstrap',10,{day:'2026-03-27'});await assert.rejects(f.b.fetch(url('timetable/trips'),{},f.fetch),code('origin_static_window_closed'));
+  await adaptivePermit(f,'bootstrap',10,{expiresAt:f.now+90001});await assert.rejects(f.b.fetch(url('timetable/trips'),{},f.fetch),code('origin_static_window_closed'));
+  await writeFile(path.join(f.directory,'.static-adaptive-permit.json'),'{bad');await assert.rejects(f.b.fetch(url('timetable/trips'),{},f.fetch),code('origin_static_window_closed'));
+  await adaptivePermit(f,'bootstrap',10);await adaptiveWrite(f.directory,'.static-adaptive-initialized.json',{identity:'f'.repeat(64),initializedAt:f.now});await assert.rejects(f.b.fetch(url('timetable/trips'),{},f.fetch),code('origin_static_window_closed'));await adaptiveState(f);assert.equal(f.b.status().staticRate.phase,'bootstrap');await f.b.fetch(url('timetable/trips'),{},f.fetch);assert.equal(f.calls,2);assert.equal(f.b.status().counts.static,1);
+  f.advance(90000);await assert.rejects(f.b.fetch(url('timetable/trips'),{},f.fetch),code('origin_static_window_closed'));assert.equal(f.calls,2);await f.b.fetch(url('estimations'),{},f.fetch);assert.equal(f.calls,3);
+  await f.restart();assert.equal(f.b.status().counts.static,1);await assert.rejects(f.b.fetch(url('timetable/trips'),{},f.fetch),code('origin_static_window_closed'));
+ }finally{await f.close();}
+ assert.throws(()=>createOriginBudget({env:{...env,...adaptiveEnv,LINE_STATIC_EDF_ADAPTIVE_POLICY_IDENTITY:''}}),/adaptive/);
+});
+test('adaptive normal6 extension8 and explicitly dated recovery10; no automatic recovery after bootstrap',async()=>{
+ // Madrid 28 March UTC+1: 04:00Z=05 local, 05:00Z=06,07:00Z=08,09:00Z=10.
+ const f=await fixture(adaptiveEnv,Date.parse('2026-03-28T04:00:00Z'));try{await f.b.start();f.advance(60000);await adaptiveState(f,true);
+  await adaptivePermit(f,'bootstrap',10);await assert.rejects(f.b.fetch(url('topology/stops'),{},f.fetch),code('origin_static_window_closed'));
+  await adaptivePermit(f,'normal',6);await f.b.fetch(url('topology/stops'),{},f.fetch);assert.equal(f.calls,1);
+  f.set(Date.parse('2026-03-28T05:00:00Z'));await adaptivePermit(f,'normal',6);await assert.rejects(f.b.fetch(url('topology/stops'),{},f.fetch),code('origin_static_window_closed'));
+  await adaptivePermit(f,'extension',8);await f.b.fetch(url('topology/stops'),{},f.fetch);assert.equal(f.calls,2);
+  f.set(Date.parse('2026-03-28T07:00:00Z'));await adaptivePermit(f,'extension',8);await assert.rejects(f.b.fetch(url('topology/stops'),{},f.fetch),code('origin_static_window_closed'));
+  await adaptivePermit(f,'recovery',10);await assert.rejects(f.b.fetch(url('topology/stops'),{},f.fetch),code('origin_static_window_closed'));assert.equal(f.calls,2);
+  await f.restart({LINE_STATIC_EDF_RECOVERY_DATE:'2026-03-28'});await adaptivePermit(f,'recovery',10);await f.b.fetch(url('topology/stops'),{},f.fetch);assert.equal(f.calls,3);
+  f.set(Date.parse('2026-03-28T09:00:00Z'));await adaptivePermit(f,'recovery',10);await assert.rejects(f.b.fetch(url('topology/stops'),{},f.fetch),code('origin_static_window_closed'));assert.equal(f.calls,3);
+ }finally{await f.close();}
+});
+test('adaptive no static origin before explicitly authorized Madrid date; provider 403/429 global still dominates valid lease',async()=>{
+ const denied=await fixture({...adaptiveEnv,LINE_STATIC_EDF_ADAPTIVE_NOT_BEFORE:'2026-03-29'},Date.parse('2026-03-28T04:00:00Z'));try{await denied.b.start();denied.advance(60000);await adaptiveState(denied);await adaptivePermit(denied,'bootstrap',10);await assert.rejects(denied.b.fetch(url('timetable/trips'),{},denied.fetch),code('origin_static_window_closed'));assert.equal(denied.calls,0);await denied.b.fetch(url('estimations'),{},denied.fetch);assert.equal(denied.calls,1);}finally{await denied.close();}
+ const f=await fixture(adaptiveEnv,Date.parse('2026-03-28T04:00:00Z'));try{await f.b.start();f.advance(60000);await adaptiveState(f);await adaptivePermit(f,'bootstrap',10);await f.b.fetch(url('timetable/trips'),{},async()=>reply(429,{'retry-after':'90'}));assert.equal(f.b.status().counts.static,1);await assert.rejects(f.b.fetch(url('estimations'),{},f.fetch),code('origin_cooldown'));f.advance(90000);await adaptivePermit(f,'bootstrap',10);await f.b.fetch(url('timetable/trips'),{},async()=>reply(403));await f.restart();await assert.rejects(f.b.fetch(url('estimations'),{},f.fetch),code('origin_access_blocked'));}finally{await f.close();}
+});

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import {createHash} from 'node:crypto';
 import path from 'node:path';
 import {validRateProfile,validRateState,initializeRate,projectRate,rateDecision,reserveRate,rateView} from './rate-buckets.mjs';
 
@@ -36,6 +37,13 @@ function integer(env, name, fallback) {
 }
 function config(env) {
  const mode=env.ORIGIN_LIMIT_MODE||'daily';if(!['daily','rate'].includes(mode))throw Error('Invalid ORIGIN_LIMIT_MODE');
+ const staticFlag=env.ORIGIN_STATIC_RATE_ENABLED||'false';if(!['true','false'].includes(staticFlag))throw Error('Invalid ORIGIN_STATIC_RATE_ENABLED');
+ const staticRate=staticFlag==='true',staticStart=integer(env,'ORIGIN_STATIC_RATE_START_HOUR',0),staticEnd=integer(env,'ORIGIN_STATIC_RATE_END_HOUR',6);
+ const adaptiveFlag=env.LINE_STATIC_EDF_ADAPTIVE_ENABLED||'false';if(!['true','false'].includes(adaptiveFlag))throw Error('Invalid LINE_STATIC_EDF_ADAPTIVE_ENABLED');
+ const adaptive=adaptiveFlag==='true',adaptiveIdentity=env.LINE_STATIC_EDF_ADAPTIVE_POLICY_IDENTITY||'',notBefore=env.LINE_STATIC_EDF_ADAPTIVE_NOT_BEFORE||'',recovery=env.LINE_STATIC_EDF_RECOVERY_DATE||'';
+ const validDate=d=>!d||/^\d{4}-\d{2}-\d{2}$/.test(d)&&Number.isFinite(Date.parse(d+'T00:00:00Z'))&&new Date(d+'T00:00:00Z').toISOString().slice(0,10)===d;
+ if(adaptive&&(!staticRate||mode!=='rate'||staticStart!==0||staticEnd!==10||!/^[a-f0-9]{64}$/.test(adaptiveIdentity)||!validDate(notBefore)||!validDate(recovery)))throw Error('Invalid explicit adaptive static policy');
+ if(staticStart<0||staticStart>=staticEnd||staticEnd>24||staticRate&&mode!=='rate')throw Error('Invalid static rate window');
  const total=integer(env,'ORIGIN_DAILY_MAX_REQUESTS',5000);
  const staticMax=integer(env,'ORIGIN_STATIC_DAILY_MAX_REQUESTS',Math.min(3000,Math.floor(total*0.6)));
  const realtime=integer(env,'ORIGIN_REALTIME_DAILY_MAX_REQUESTS',Math.min(2000,total-Math.floor(total*0.6)));
@@ -48,10 +56,11 @@ function config(env) {
   hourRate:integer(env,'ORIGIN_RT_REFILL_PER_HOUR',null),hourBurst:integer(env,'ORIGIN_RT_HOUR_BURST',null),
   auxRate:integer(env,'ORIGIN_AUX_REFILL_PER_MIN',0),auxBurst:integer(env,'ORIGIN_AUX_BURST',0)}:null;
  if(profile&&!validRateProfile(profile))throw Error('Invalid or missing origin rate configuration');
+ if(staticRate&&concurrency!==1)throw Error('Static rate requires single physical transport');
  if(auxiliary<0 || auxiliary>50 || concurrency<1 || concurrency>16 || failures<1 || backoff<1000 ||
     (total!==null && realtime!==null && realtime>total)) throw Error('Invalid origin budget configuration');
- return {mode,profile,total, staticMax, realtime, auxiliary, interval, concurrency, failures, backoff,
-  configured:[total,staticMax,realtime,interval].every(v=>v!==null)};
+ return {mode,profile,total, staticMax, realtime, auxiliary, interval, concurrency, failures, backoff,staticRate,staticStart,staticEnd,
+  adaptive,adaptiveIdentity,notBefore,recovery,configured:[total,staticMax,realtime,interval].every(v=>v!==null)};
 }
 function atomic(file, data) {
  const tmp=file+'.tmp-'+process.pid;
@@ -84,6 +93,7 @@ function retryDelay(value, now) {
 export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR || './data/lines',
  now=Date.now, sleep=ms=>new Promise(r=>setTimeout(r,ms))}={}) {
  const cfg=config(env), file=path.resolve(directory,'.origin-ledger.json');
+ const permitFile=path.resolve(directory,'.static-adaptive-permit.json'),policyFile=path.resolve(directory,'.static-adaptive-state.json'),initFile=path.resolve(directory,'.static-adaptive-initialized.json');
  let lock=null, opening=null, ledger=null, closed=false, lost=false, tail=Promise.resolve();
  let active=0, activeNormal=0, waiting=[], nextStart=0;
  function serial(fn) {
@@ -139,17 +149,34 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
   if(day!==ledger.day){ledger.day=day;ledger.counts={static:0,realtime:0,total:0};if(ledger.auxiliary)ledger.auxiliary={day,count:0};save();}
  }
  const normalBusy=()=>activeNormal>0||waiting.some(x=>!x.aux);
+ const localHour=t=>Number(new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Madrid',hour:'2-digit',hourCycle:'h23'}).format(new Date(t)));
+ const configuredStaticOpen=t=>cfg.staticRate&&localHour(t)>=cfg.staticStart&&localHour(t)<cfg.staticEnd&&(!cfg.adaptive||!cfg.notBefore||dayKey(t)>=cfg.notBefore);
+ const canonical=x=>Array.isArray(x)?x.map(canonical):x&&typeof x==='object'?Object.fromEntries(Object.keys(x).sort().map(k=>[k,canonical(x[k])])):x;
+ function adaptiveFile(file){const st=fs.lstatSync(file);if(!st.isFile()||st.isSymbolicLink()||st.size>4096)throw Error('invalid adaptive file');const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);let raw;try{const opened=fs.fstatSync(fd);if(!opened.isFile()||opened.size>4096)throw Error('invalid adaptive file');raw=fs.readFileSync(fd,'utf8');}finally{fs.closeSync(fd);}const e=JSON.parse(raw);if(e?.version!==1||!e.payload||e.sha256!==createHash('sha256').update(JSON.stringify(canonical(e.payload))).digest('hex'))throw Error('invalid adaptive envelope');return e.payload;}
+ function adaptivePermit(t){
+  if(!cfg.adaptive||!configuredStaticOpen(t))return null;
+  try{const p=adaptiveFile(permitFile),s=adaptiveFile(policyFile),init=adaptiveFile(initFile),day=dayKey(t),h=localHour(t),ends={bootstrap:10,normal:6,extension:8,recovery:10};
+   if(init.identity!==cfg.adaptiveIdentity||!Number.isSafeInteger(init.initializedAt)||init.initializedAt<0||init.initializedAt>t||s.identity!==cfg.adaptiveIdentity||typeof s.completed!=='boolean'||s.completed&&(!Number.isSafeInteger(s.completedAt)||s.completedAt<init.initializedAt||s.completedAt>t||!/^[a-f0-9]{20}$/.test(s.witness?.generationId||'')||!/^[a-f0-9]{64}$/.test(s.witness?.sha256||'')||!/^\d{4}-\d{2}-\d{2}$/.test(s.witness?.dateFrom||'')||!/^\d{4}-\d{2}-\d{2}$/.test(s.witness?.dateTo||'')||Date.parse(s.witness.dateTo+'T00:00Z')-Date.parse(s.witness.dateFrom+'T00:00Z')!==30*86400000))return null;
+   if(Object.keys(p).sort().join(',')!=='day,endHour,expiresAt,identity,issuedAt,phase'||p.identity!==cfg.adaptiveIdentity||p.day!==day||!Object.hasOwn(ends,p.phase)||p.endHour!==ends[p.phase]||h>=p.endHour||!Number.isSafeInteger(p.issuedAt)||!Number.isSafeInteger(p.expiresAt)||p.issuedAt<init.initializedAt||s.completed&&p.issuedAt<s.completedAt||p.issuedAt>t||dayKey(p.issuedAt)!==day||p.expiresAt<=t||p.expiresAt<=p.issuedAt||p.expiresAt-p.issuedAt>90000)return null;
+   if(p.phase==='bootstrap'?s.completed:!s.completed)return null;
+   if(p.phase==='normal'&&h>=6||p.phase==='extension'&&(h<6||h>=8)||p.phase==='recovery'&&(h<8||cfg.recovery!==day))return null;
+   return p;
+  }catch{return null;}
+ }
+ const staticOpen=t=>configuredStaticOpen(t)&&(!cfg.adaptive||Boolean(adaptivePermit(t)));
+ function staticFault(code,t,waitMs=1000){return fault(code,{status:429,retryAfter:String(Math.max(1,Math.ceil(waitMs/1000))),resetAt:new Date(t+waitMs).toISOString()});}
  function priorityFault(){return fault('origin_auxiliary_priority',{status:429,retryAfter:'1'});}
- async function slot(aux) {
+ async function slot(aux,staticLane=false) {
+  if(staticLane&&(active>0||normalBusy()))throw staticFault('origin_static_priority',now());
   // Rate-mode auxiliaries never wait in the physical queue ahead of ordinary
   // work, and cannot reserve a slot while ordinary work is active or waiting.
   if(cfg.mode==='rate'&&aux&&(normalBusy()||active>=cfg.concurrency))throw priorityFault();
-  if(active<cfg.concurrency){active++;if(!aux)activeNormal++;return;}
+  if(active<cfg.concurrency){active++;if(!aux&&!staticLane)activeNormal++;return;}
   if(waiting.length>=128) throw fault('origin_queue_full');
   await new Promise(resolve=>waiting.push({resolve,aux}));
  }
- function release(aux){
-  if(!aux)activeNormal--;
+ function release(aux,staticLane=false){
+  if(!aux&&!staticLane)activeNormal--;
   if(waiting.length){const next=waiting.shift();if(!next.aux)activeNormal++;next.resolve();}else active--;
  }
  function rateFault(decision,aux,t){
@@ -160,9 +187,10 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
  async function fetchOrigin(url, options, fetchFn, admissionClass) {
   const kind=classify(url);
   const aux=admissionClass==='auxiliary';
+  const staticLane=cfg.mode==='rate'&&cfg.staticRate&&kind==='static';
   if(admissionClass!==undefined&&(!aux||kind!=='realtime'||!new URL(url).pathname.endsWith('/estimations')))throw fault('origin_admission_class_invalid');
   await open();
-  await slot(aux);
+  await slot(aux,staticLane);
   try {
    // Serialize the interval, ledger reservation and invocation. The transport
    // promise is deliberately not awaited under the reservation mutex.
@@ -185,13 +213,15 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
     if(cfg.mode==='rate'){
      // Persist the actual elapsed refill point even on a denied admission.
      // Read-only status projections never advance the authoritative clock.
-     if(kind==='static'){save();throw fault('origin_static_disabled');}
+     if(kind==='static'&&!staticLane){save();throw fault('origin_static_disabled');}
+     if(staticLane&&!staticOpen(t)){save();throw staticFault('origin_static_window_closed',t,60000);}
+     if(staticLane&&normalBusy()){save();throw staticFault('origin_static_priority',t);}
      if(aux&&normalBusy()){save();throw priorityFault();}
-     const decision=rateDecision(ledger.rate,aux);
-     if(!decision.allowed){save();throw rateFault(decision,aux,t);}
-     if(t<nextStart){save();return {wait:nextStart-t};}
-     ledger.rate=reserveRate(ledger.rate,aux,ledger.day);
-     c.total++;c.realtime++;
+     const decision=rateDecision(ledger.rate,aux,staticLane);
+     if(!decision.allowed){save();if(staticLane)throw staticFault('origin_static_rate_limited',t,decision.waitMs===null?60000:Math.max(1,decision.waitMs));throw rateFault(decision,aux,t);}
+     if(t<nextStart){save();if(staticLane)throw staticFault('origin_static_priority',t,nextStart-t);return {wait:nextStart-t};}
+     ledger.rate=reserveRate(ledger.rate,aux,ledger.day,staticLane);
+     c.total++;c[kind]++;
     }else{
      const auxCount=ledger.auxiliary?.day===ledger.day?ledger.auxiliary.count:0;
      if(aux&&auxCount>=cfg.auxiliary)throw fault('origin_auxiliary_budget_exhausted',{resetAt:resetAt(t)});
@@ -204,6 +234,9 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
     ledger.lastStart=t;nextStart=t+cfg.interval;
     save(); // A crash after this point never refunds the attempt.
     nextStart=now()+cfg.interval;
+    // Reservation is durable and never refunded; a lease expiring during fsync
+    // must not dispatch after its approved cutoff.
+    if(staticLane&&!staticOpen(now()))throw staticFault('origin_static_window_closed',now(),60000);
     let promise;
     try {promise=Promise.resolve(fetchFn(url,options));} catch(e){promise=Promise.reject(e);}
     // Install a rejection handler before leaving the mutex.
@@ -227,7 +260,7 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
     save();
    });
    return response;
-  } finally {release(aux);}
+  } finally {release(aux,staticLane);}
  }
  function status() {
   const t=now(), day=dayKey(t);
@@ -239,7 +272,8 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
    if(v){const eligible=stamp=>stamp===null||ledger.blocked?null:new Date(Math.max(Date.parse(stamp),nextStart,ledger.cooldownUntil)).toISOString();
     v.rate.nextAvailableAt=eligible(v.rate.nextAvailableAt);v.rate.auxiliaryNextAvailableAt=eligible(v.rate.auxiliaryNextAvailableAt);}
    return {mode:'rate',configured:cfg.configured,available,day,ledgerDay:ledger?.day||null,resetAt:null,telemetryResetAt:resetAt(t),
-    counts,limits:{total:null,static:0,realtime:null},remaining:v?{total:v.remaining,static:0,realtime:v.remaining}:null,
+    counts,limits:{total:null,static:cfg.staticRate?null:0,realtime:null},remaining:v?{total:v.remaining,static:available&&staticOpen(t)&&!ledger.blocked&&t>=ledger.cooldownUntil&&!normalBusy()&&active===0?Math.max(0,v.remaining-2):0,realtime:v.remaining}:null,
+    ...(cfg.staticRate?{staticRate:{enabled:true,windowOpen:staticOpen(t),startHour:cfg.staticStart,endHour:cfg.staticEnd,reserve:2,...(cfg.adaptive?{adaptive:true,configuredWindowOpen:configuredStaticOpen(t),phase:adaptivePermit(t)?.phase||null,permitExpiresAt:adaptivePermit(t)?.expiresAt||null}:{})}}:{}),
     auxiliary:{limit:cfg.profile.auxRate&&cfg.profile.auxBurst?null:0,count:v?.auxCount??null,remaining:v?.auxRemaining??null},
     rate:v?.rate??null,cooldownUntil:ledger?.cooldownUntil||null,cooldownReason:ledger?.cooldownReason||null,blocked:ledger?.blocked||false};
   }

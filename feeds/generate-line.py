@@ -24,6 +24,10 @@ import uuid
 import zipfile
 import template_patterns as patterns
 import journey_patterns as journeys
+import static_checkpoint as checkpoints
+import static_date_work as date_work
+import static_edf as edf
+import night_topology as night
 from collections import Counter
 
 ROOT = Path(__file__).resolve().parent
@@ -37,6 +41,11 @@ class BudgetExhausted(RuntimeError):
 
 
 class OriginRejected(RuntimeError):
+    pass
+
+
+class LocalStaticDeferred(RuntimeError):
+    """Local authority refused admission; provider cooldown is not implied."""
     pass
 
 
@@ -60,7 +69,19 @@ def get(base, endpoint, params=None, receipt=False, proof=False):
     if interval < 0:
         raise ValueError('Invalid request interval')
     last = None
-    for attempt in range(3):
+    attempt=0
+    edf_enabled=os.environ.get('LINE_STATIC_EDF_ENABLED','false')=='true'
+    if edf_enabled:
+        parsed=urllib.parse.urlparse(base)
+        allowed={'127.0.0.1','::1','localhost',os.environ.get('HOST','127.0.0.1')}
+        if parsed.scheme!='http' or parsed.hostname not in allowed or parsed.username or parsed.password or parsed.path not in ('','/') or parsed.query or parsed.fragment:raise ValueError('EDF source must be local authority')
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self,*args,**kwargs):return None
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect()).open
+        deadline=float(os.environ['LINE_STATIC_EDF_DEADLINE_UNIX'])
+    else:opener=urllib.request.urlopen;deadline=None
+    while attempt<3:
+        if deadline is not None and time.time()>=deadline:raise LocalStaticDeferred('local static window ended')
         with request_lock:
             request_count += 1
             if request_count > int(os.environ.get('LINE_MAX_REQUESTS', '20000')):
@@ -68,7 +89,7 @@ def get(base, endpoint, params=None, receipt=False, proof=False):
             time.sleep(max(0, next_request - time.monotonic()))
             next_request = time.monotonic() + interval
         try:
-            with urllib.request.urlopen(url, timeout=30) as response:
+            with opener(url, timeout=30) as response:
                 value = json.load(response)
                 if not isinstance(value, dict) or 'data' not in value:
                     raise ValueError(f'Unexpected response for {endpoint}')
@@ -92,6 +113,13 @@ def get(base, endpoint, params=None, receipt=False, proof=False):
                 raise OriginRejected('Origin budget unavailable; operator review required') from exc
             if isinstance(exc, urllib.error.HTTPError) and exc.code == 503 and exc.headers.get('X-Origin-Budget') == 'exhausted':
                 raise BudgetExhausted(exc.headers.get('X-Origin-Reset')) from exc
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 429 and edf_enabled and exc.headers.get('X-Origin-Admission')=='static_wait':
+                try:
+                    body=json.loads(exc.read(4096));retry=float(exc.headers.get('Retry-After','1'))
+                    if body.get('error') not in ('origin_static_priority','origin_static_rate_limited','origin_static_window_closed') or not 1<=retry<=3600:raise ValueError('invalid static wait')
+                except (ValueError,TypeError,AttributeError):raise LocalStaticDeferred('invalid local static wait') from exc
+                if body['error']=='origin_static_window_closed' or time.time()+retry>=deadline:raise LocalStaticDeferred('local static window ended') from exc
+                time.sleep(retry);continue # local admission only, not a physical retry or global cooldown
             if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
                 delay = exc.headers.get('Retry-After', '1800')
                 try:
@@ -105,6 +133,7 @@ def get(base, endpoint, params=None, receipt=False, proof=False):
                 raise RuntimeError(f'Origin rejected {endpoint}: HTTP {exc.code}') from exc
             if attempt < 2:
                 time.sleep(2 ** attempt)
+            attempt+=1
     raise RuntimeError(f'Unable to fetch {endpoint}: {last}')
 
 
@@ -133,6 +162,90 @@ def topology(base, endpoint, cache_dir):
         os.replace(temporary, target)
         return value
 
+
+
+def dated_topology(base,endpoint,cache_dir,params=None,return_receipt=False,cache_only=False):
+    """Share exact physical receipt evidence, including geometry, across EDF workers.
+
+    This is optional local acceleration; never renew a source receipt by mtime.
+    A stale/malformed/foreign record is a miss. One exact key, bounded TTL and
+    existing origin authority handle all physical requests.
+    """
+    night_mode=night.enabled() and not return_receipt # municipality proof always original <=1h
+    night_dir=Path(cache_dir)/'edf-topology-night-v1'
+    directory=night_dir if night_mode else Path(cache_dir)/'edf-topology-v1';directory.mkdir(parents=True,exist_ok=True)
+    ttl=night.TTL if night_mode else int(os.environ.get('LINE_TOPOLOGY_CACHE_SECONDS','3600'))
+    if not 0<ttl<=(night.TTL if night_mode else 3600):raise ValueError('invalid EDF topology TTL')
+    key=checkpoints.digest([endpoint,params or {}]);target=directory/(key+'.json')
+    if directory.is_symlink():raise ValueError('invalid EDF topology directory')
+    with open(directory/'.cache.lock','a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        floor=night.floors(night.state(night_dir,time.time())).get(key,0) if night.enabled() else 0
+        def fresh(at):return (night.usable(at,time.time(),floor) if night_mode else checkpoints.fresh(at,time.time(),ttl,False) and (floor==0 or at>floor))
+        try:
+            record=date_work.read_envelope(target)
+            if record['key']!=key or not fresh(record['receivedAt']) or not isinstance(record['data'],list) or not record['data']:raise ValueError('invalid topology evidence')
+            return (record['data'],record['receivedAt']) if return_receipt else record['data']
+        except (OSError,ValueError,TypeError,KeyError):pass
+        if cache_only:raise LocalStaticDeferred('exact cached metadata receipt unavailable')
+        data,at,status=get(base,endpoint,params,receipt=True,proof=True)
+        if status not in ('fresh','refreshed') or not isinstance(data,list) or not data:raise ValueError('missing genuine dated topology receipt')
+        if not fresh(at):
+            if night.enabled():raise LocalStaticDeferred('waiting for genuine newer topology receipt')
+            raise ValueError('missing genuine dated topology receipt')
+        tmp=target.with_name('.date-work-'+target.name+'.tmp')
+        if tmp.exists() and not tmp.is_symlink():tmp.unlink()
+        # Bounded optional cache; if a large topology cannot fit, exact fresh
+        # returned data remains usable and no stale or synthetic receipt is made.
+        try:
+            files=list(directory.glob('*.json'))
+            for path in files:
+                if path==target or path.is_symlink():continue
+                try:
+                    # mtime is only a disposable-cache eviction hint, never a
+                    # source receipt or authorization to reuse any record.
+                    if not night_mode and time.time()-path.stat().st_mtime>ttl*2:path.unlink()
+                except OSError:pass
+            files=[p for p in directory.glob('*.json') if p.is_file() and not p.is_symlink() and p!=target]
+            payload={'key':key,'receivedAt':at,'data':data};size=len(checkpoints.encoded(date_work.envelope(payload)))
+            if len(files)<4096 and sum(p.stat().st_size for p in files)+size<=128*1024*1024:date_work._atomic(target,payload)
+        except (OSError,ValueError,TypeError):pass
+        return (data,at) if return_receipt else data
+
+
+def invalidate_night(cache_dir,event,at):
+    directory=Path(cache_dir)/'edf-topology-night-v1'
+    with open(directory/'.cache.lock','a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX);now=time.time()
+        if night.invalidate(directory,night.state(directory,now),event,at,now):
+            raise LocalStaticDeferred('exact source contradiction requires newer topology evidence')
+
+
+def prior_stop_sequences(destination,namespace,date,now):
+    """Prior actual ordered source stops, only for contradiction detection.
+
+    Never used to infer missing trips or renew any receipt.
+    """
+    try:
+        d=date_work.read_envelope(date_work.work_root(destination)/(date+'.json'))
+        if d['sourceNamespace']!=namespace or d['date']!=date:return {}
+        snap=d['snapshot'];receipts=d['arrivalReceivedAt']
+    except (OSError,ValueError,TypeError,KeyError):
+        try:
+            current=Path(destination)/'current';m=json.loads((current/'manifest.json').read_text())
+            if m.get('dateWork',{}).get('sourceNamespace')!=namespace:return {}
+            snap=json.loads((current/(date+'.json')).read_text());receipts=m['arrivalFetchedAt'][date]
+        except (OSError,ValueError,TypeError,KeyError):return {}
+    result={}
+    try:
+        lookup={s['iIdParada']:s for s in snap['stops']}
+        for entry in snap['trips']:
+            trip=entry['trip'];tid=trip['iIdExpedicion'];at=receipts.get(tid)
+            if not checkpoints.fresh(at,now,7*86400,False):continue
+            checkpoints.validate_arrivals(date,trip,entry['arrivals'],lookup,patterns.instant)
+            result[tid]=(trip['iIdLineaTrayecto'],tuple((a['iOrden'],a['iIdParada']) for a in sorted(entry['arrivals'],key=lambda x:x['iOrden'])),at)
+    except (ValueError,TypeError,KeyError,AttributeError):return {}
+    return result
 
 
 def exact_seed(previous, manifest, date, line, operator, operator_id, route_ids,
@@ -268,13 +381,160 @@ def same_journey(previous_trip, current_trip):
     return previous_trip == current_trip
 
 
+def assemble_static(stage, dates, geometry, stop_lookup, route_lookup):
+    """Export exact staged snapshots to GTFS without any source transport.
+
+    This is the former generation-local assembly verbatim; caller still owns
+    complete date validation, the manifest and atomic publication pointer.
+    """
+    all_tables = {}
+    for date in dates:
+        snapshot = json.loads((stage / (date + '.json')).read_text(encoding='utf8'))
+        details = snapshot['trips']
+        for entry in details:
+            entry['shape'] = geometry[entry['trip']['iIdLineaTrayecto']]
+        if details:
+            tables, _ = exporter.tables(snapshot)
+            if tables:
+                for name, content in tables.items():
+                    rows = list(csv.reader(io.StringIO(content)))
+                    if name in ('trips.txt', 'stop_times.txt'):
+                        index = rows[0].index('trip_id')
+                        for row in rows[1:]:
+                            row[index] += '@' + date.replace('-', '')
+                    if name not in all_tables:
+                        all_tables[name] = rows
+                    elif name in ('trips.txt', 'stop_times.txt', 'calendar_dates.txt'):
+                        all_tables[name].extend(rows[1:])
+                    elif name in ('stops.txt', 'shapes.txt'):
+                        existing = {tuple(row) for row in all_tables[name][1:]}
+                        all_tables[name].extend(row for row in rows[1:] if tuple(row) not in existing)
+    if not all_tables:
+        raise ValueError('No trips available in requested range')
+    with zipfile.ZipFile(stage / 'gtfs-static.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
+        for name, rows in all_tables.items():
+            fields, data = list(rows[0]), rows[1:]
+            if name == 'stops.txt':
+                fields.append('stop_code')
+                data = [row + [str(stop_lookup[row[0]].get('sIdParada') or '')] for row in data]
+            if name == 'trips.txt':
+                fields.append('trip_headsign')
+                index = rows[0].index('shape_id')
+                data = [row + [(route_lookup[row[index]].get('sTextoPI') or route_lookup[row[index]].get('sDenominacion') or '').strip()] for row in data]
+            output = io.StringIO(newline='')
+            writer = csv.writer(output, lineterminator='\n')
+            writer.writerows([fields, *data])
+            archive.writestr(name, output.getvalue())
+
+
+def date_work_policy():
+    refresh_days=int(os.environ.get('LINE_REFRESH_INTERVAL_DAYS','7'))
+    list_days=int(os.environ.get('LINE_LIST_REFRESH_INTERVAL_DAYS','7'))
+    list_ttl=int(os.environ.get('LINE_LIST_REUSE_SECONDS',str(list_days*86400)))
+    arrival_ttl=int(os.environ.get('LINE_SNAPSHOT_REUSE_SECONDS',str(refresh_days*86400)))
+    mode=os.environ.get('LINE_LIST_REFRESH_MODE','rolling')
+    if refresh_days!=7 or list_days!=7 or not 0<list_ttl<=7*86400 or not 0<arrival_ttl<=7*86400 or mode not in ('all','rolling'):
+        raise ValueError('Experimental date work requires existing seven-day exact policy')
+    return dict(refresh_days=refresh_days,list_days=list_days,list_ttl=list_ttl,arrival_ttl=arrival_ttl,list_all=mode=='all')
+
+
+def require_date_work(args):
+    if (os.environ.get('LINE_STATIC_DATE_WORK_ENABLED','false')!='true' or os.environ.get('LINE_STATIC_CHECKPOINT_ENABLED','false')!='true'
+            or os.environ.get('LINE_STATIC_MODE')!='incremental' or os.environ.get('LINE_CROSS_DATE_REUSE_ENABLED','false')!='false'):
+        raise ValueError('Experimental date work is explicitly opt-in, exact incremental only')
+    namespace=os.environ.get('LINE_STATIC_SOURCE_NAMESPACE','').strip()
+    if os.environ.get('ORIGIN_URL') and not namespace:raise ValueError('Alternate source requires explicit namespace')
+    return checkpoints.source_namespace(args.base_url,namespace)
+
+
+def assemble_date_window(args,line_id,first):
+    namespace=require_date_work(args);policy=date_work_policy();destination=Path(args.output)/line_id
+    previous=destination/'current';prior={}
+    if previous.exists():
+        prior=json.loads((previous/'manifest.json').read_text(encoding='utf8'))
+        if prior.get('lineId')!=line_id:raise ValueError('Prior generation identity mismatch')
+        if prior.get('dateTo','')>(first+dt.timedelta(days=args.days-1)).isoformat():raise ValueError('Date work cannot shorten current coverage')
+    prior_date=(first-dt.timedelta(days=1)).isoformat();retain_prior=False
+    if previous.exists() and any(c.get('date')==prior_date for c in prior.get('counts',[])):
+        prior_snapshot=json.loads((previous/(prior_date+'.json')).read_text(encoding='utf8'))
+        retain_prior=any(patterns.instant(a['dtHora']).astimezone(checkpoints.ZONE).date()>=first for entry in prior_snapshot['trips'] for a in entry['arrivals'])
+    context,docs,stops=date_work.load_window(destination,line_id,namespace,first,args.days,time.time(),retain_prior=retain_prior,**policy)
+    guard=night.active_guard(args.output,namespace,time.time())
+    if guard:
+        if any(guard.check(d,context) for d in docs):raise ValueError('affected topology contradiction unresolved')
+    if args.operator and args.operator!=context['operator']['iIdOperator']:raise ValueError('Date work operator mismatch')
+    if args.short_name and args.short_name!=context['line']['sCodigoPublico']:raise ValueError('Date work short name mismatch')
+    work_digest=checkpoints.digest([context,docs]);prior_work=prior.get('dateWork',{})
+    if prior_work.get('digest')==work_digest and (previous/'gtfs-static.zip').is_file():
+        actual_sha=hashlib.sha256((previous/'gtfs-static.zip').read_bytes()).hexdigest()
+        if actual_sha==prior_work.get('zipSha256'):
+            subprocess.run(['node',str(ROOT/'validate-line.mjs'),str(previous)],check=True)
+            print(json.dumps({'lineId':line_id,'generationId':prior['generationId'],'dateWork':True,'unchanged':True}),flush=True);return
+    generations=destination/'generations';generations.mkdir(parents=True,exist_ok=True)
+    generation_id=dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'-'+uuid.uuid4().hex[:8];stage=generations/('.'+generation_id);final=generations/generation_id;stage.mkdir()
+    try:
+        dates=[doc['date'] for doc in docs]
+        for doc in docs:(stage/(doc['date']+'.json')).write_text(json.dumps(doc['snapshot'],ensure_ascii=False,separators=(',',':')),encoding='utf8')
+        route_lookup={r['iIdLineaTrayecto']:r for r in context['routes']}
+        assemble_static(stage,dates,context['geometry'],stops,route_lookup)
+        list_at={doc['date']:doc['listReceivedAt'] for doc in docs};arrival_at={doc['date']:doc['arrivalReceivedAt'] for doc in docs}
+        fetched={d:min([*list_at[d].values(),*arrival_at[d].values()]) for d in dates}
+        manifest={'lineId':line_id,'routeIds':[r['iIdLineaTrayecto'] for r in context['routes']], 'generationId':generation_id,'dateFrom':dates[0],'dateTo':dates[-1],
+                  'counts':[{'date':doc['date'],'trips':len(doc['snapshot']['trips'])} for doc in docs],'operatorId':context['operator']['iIdOperator'],'fetchedAt':fetched,
+                  'sourceFingerprint':context['fingerprint'],'arrivalFetchedAt':arrival_at,'listFetchedAt':list_at,'listRefreshMode':'all' if policy['list_all'] else 'rolling',
+                  'listRefreshPending':sorted({r for doc in docs for r in doc.get('pendingRouteIds',[])}),'dateWork':{'version':1,'sourceNamespace':namespace,'digest':work_digest,'zipSha256':hashlib.sha256((stage/'gtfs-static.zip').read_bytes()).hexdigest()},'crossDateEvidence':{},'crossDatePatterns':{},'templateModelHash':None,'templateInferred':{}}
+        (stage/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf8')
+        subprocess.run(['node',str(ROOT/'validate-line.mjs'),str(stage)],check=True)
+        # Durably stage the exact files before taking the shared topology lock.
+        # A concurrent contradiction must not slip between final guard and swap.
+        old_current=previous.resolve() if previous.is_symlink() else None
+        for file in stage.iterdir():
+            fd=os.open(file,os.O_RDONLY)
+            try:os.fsync(fd)
+            finally:os.close(fd)
+        fd=os.open(stage,os.O_RDONLY)
+        try:os.fsync(fd)
+        finally:os.close(fd)
+        with night.lock_guard(args.output,namespace):
+            checked_context,checked_docs,_=date_work.load_window(destination,line_id,namespace,first,args.days,time.time(),retain_prior=retain_prior,**policy)
+            if checked_context!=context or checked_docs!=docs:raise ValueError('Date work changed during assembly')
+            guard=night.active_guard(args.output,namespace,time.time())
+            if guard and any(guard.check(d,context) for d in docs):raise ValueError('affected topology contradiction unresolved')
+            stage.rename(final)
+            fd=os.open(generations,os.O_RDONLY)
+            try:os.fsync(fd)
+            finally:os.close(fd)
+            pointer=destination/('.current-'+uuid.uuid4().hex);pointer.symlink_to(Path('generations')/generation_id);os.replace(pointer,destination/'current')
+            fd=os.open(destination,os.O_RDONLY)
+            try:os.fsync(fd)
+            finally:os.close(fd)
+        keep={final.resolve(),old_current}
+        for entry in generations.iterdir():
+            if entry.resolve() in keep or not entry.is_dir() or entry.is_symlink():continue
+            if entry.name.startswith('.') or (entry/'manifest.json').is_file():
+                if time.time()-entry.stat().st_mtime>=int(os.environ.get('LINE_PRUNE_MIN_AGE_SECONDS','3600')):
+                    try:shutil.rmtree(entry)
+                    except OSError as exc:print(f'Cleanup deferred: {exc}',file=sys.stderr)
+        print(json.dumps({'lineId':line_id,'generationId':generation_id,'dateWork':True,'output':str(final)},ensure_ascii=False),flush=True)
+    except BaseException:
+        shutil.rmtree(stage,ignore_errors=True);raise
+
+
 def generate(args):
     line_id = str(uuid.UUID(args.line))
     first = dt.date.fromisoformat(args.start_date) if args.start_date else dt.datetime.now(dt.timezone.utc).astimezone(__import__('zoneinfo').ZoneInfo('Europe/Madrid')).date()
     if args.days < 1 or args.days > 31:
         raise ValueError('days must be between 1 and 31')
+    work_date=getattr(args,'collect_date',None)
+    if getattr(args,'assemble_dates',False):return assemble_date_window(args,line_id,first)
+    if work_date:
+        work_namespace=require_date_work(args);policy=date_work_policy();work_offset=(dt.date.fromisoformat(work_date)-first).days
+        if not 0<=work_offset<args.days:raise ValueError('Date work target is outside anchor horizon')
     cache_dir = os.environ.get('LINE_SOURCE_CACHE_DIR', str(Path(args.output) / '.source-cache'))
-    lines, routes, stops, operators = [topology(args.base_url, endpoint, cache_dir)
+    if work_date:cache_dir=str(Path(cache_dir)/('dated-'+work_namespace))
+    edf_work=bool(work_date and os.environ.get('LINE_STATIC_EDF_ENABLED','false')=='true')
+    topology_fn=dated_topology if edf_work else topology
+    lines, routes, stops, operators = [topology_fn(args.base_url, endpoint, cache_dir)
                                       for endpoint in ('lines', 'routes', 'stops', 'operators')]
     line = next((x for x in lines if x.get('iIdLinea') == line_id), None)
     if not line:
@@ -297,7 +557,7 @@ def generate(args):
     route_lookup = {r['iIdLineaTrayecto']: r for r in route_list}
     stop_lookup = {s['iIdParada']: s for s in stops}
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-        geometry = dict(zip(route_ids, pool.map(lambda r: get(args.base_url, 'geometry', {'routeAppId': r}), route_ids)))
+        geometry = dict(zip(route_ids, pool.map(lambda r: dated_topology(args.base_url,'geometry',cache_dir,{'routeAppId':r}) if edf_work else get(args.base_url, 'geometry', {'routeAppId': r}), route_ids)))
     destination = Path(args.output) / line_id
     generations = destination / 'generations'
     generations.mkdir(parents=True, exist_ok=True)
@@ -313,7 +573,6 @@ def generate(args):
     refresh_days = int(os.environ.get('LINE_REFRESH_INTERVAL_DAYS', '7'))
     if not 1 <= refresh_days <= 31:
         raise ValueError('Invalid refresh interval')
-    all_tables = {}
     counts = []
     optimization = Counter()
     inferred_by_date = {}
@@ -343,6 +602,10 @@ def generate(args):
     previous_manifest = {}
     if previous.exists():
         previous_manifest = json.loads((previous / 'manifest.json').read_text(encoding='utf8'))
+    if work_date and previous_manifest.get('dateWork',{}).get('sourceNamespace')!=work_namespace:
+        # Never relabel an unscoped legacy or another provider's dated
+        # receipts as proof from this source, even with identical topology.
+        previous_manifest={}
     reuse_seconds = int(os.environ.get('LINE_SNAPSHOT_REUSE_SECONDS', str(refresh_days * 86400)))
     if reuse_seconds < 0:
         raise ValueError('Invalid snapshot reuse TTL')
@@ -360,10 +623,60 @@ def generate(args):
     # the whole regional network. Extra requests are capped per run and route.
     promoted = set(r for r in previous_manifest.get('listRefreshPending', []) if r in route_ids)
     promoted_used = Counter()
+    promotion_ledger = None
+    if work_date and os.environ.get("LINE_STATIC_EDF_ENABLED", "false")=="true":
+        promotion_ledger=edf.Promotions(destination,work_namespace,fingerprint,first,args.days,route_ids,extra_limit,promoted)
+        promoted=promotion_ledger.active()
     if previous_manifest.get('templateModelHash') == model_hash and previous_manifest.get('lineId') == line_id:
         quarantine.update(previous_manifest.get('templateQuarantine', []))
     cross_requested = (static_mode == 'incremental' and
                        os.environ.get('LINE_CROSS_DATE_REUSE_ENABLED', 'false') == 'true')
+    checkpoint_flag = os.environ.get('LINE_STATIC_CHECKPOINT_ENABLED', 'false')
+    if checkpoint_flag not in ('true', 'false'):
+        raise ValueError('Invalid LINE_STATIC_CHECKPOINT_ENABLED')
+    checkpoint = None
+    if checkpoint_flag == 'true':
+        if static_mode != 'incremental' or cross_requested or mode != 'exact' or reuse_seconds <= 0 or list_ttl <= 0:
+            raise ValueError('Static checkpoint requires explicit incremental exact mode without cross-date reuse')
+        # An alternative upstream may be configured in the local HTTP service;
+        # require a distinct opaque operator-provided namespace to avoid using
+        # old evidence across source switches. No credential/URI stored in cache.
+        namespace = os.environ.get('LINE_STATIC_SOURCE_NAMESPACE', '').strip()
+        if os.environ.get('ORIGIN_URL') and not namespace:
+            raise ValueError('Static checkpoint for alternate source requires LINE_STATIC_SOURCE_NAMESPACE')
+        checkpoint = checkpoints.StaticCheckpoint(destination, checkpoints.source_namespace(args.base_url, namespace), fingerprint, first, args.days, now=time.time)
+
+    night_mode=edf_work and night.enabled()
+    old_sequences=prior_stop_sequences(destination,work_namespace,work_date,time.time()) if night_mode else {}
+    def events_for(date,route):
+        if not night_mode:return []
+        return [e for e in night.state(night.root(args.output,work_namespace),time.time())['events'].values() if e['date']==date and e['route']==route]
+    def exact_fetch(kind, date, identity, endpoint, params, validator, max_age, same_day):
+        route=identity if kind=='list' else identity['iIdLineaTrayecto'];tid=identity['iIdExpedicion'] if kind=='arrival' else None
+        events=events_for(date,route);relevant=[e for e in events if kind=='list' or e['kind']=='arrival' and e.get('tripId')==tid]
+        floor=max((e['at'] for e in relevant),default=0)
+        if checkpoint:
+            cached = checkpoint.load(date, kind, identity, validator, max_age, same_day)
+            if cached is not None and (floor==0 or cached[1]>floor):
+                return cached
+        data, at, status = get(args.base_url, endpoint, params, receipt=True, proof=True)
+        if work_date and (status not in ('fresh','refreshed') or not checkpoints.fresh(at,time.time(),max_age,same_day)):
+            raise ValueError('Date work requires genuine fresh source receipt')
+        if floor and (at is None or at<=floor):raise LocalStaticDeferred('waiting for genuinely newer exact schedule receipt')
+        if night_mode and checkpoints.fresh(at,time.time(),7*86400,True) and isinstance(data,list):
+            if kind=='arrival':
+                old=old_sequences.get(tid);prior=next((e for e in relevant if e['kind']=='arrival'),None)
+                event=night.arrival_contradiction(date,route,tid,data,stop_lookup,old,at,prior)
+            else:event=night.list_contradiction(date,route,data)
+            if event:invalidate_night(cache_dir,dict(event,lineId=line_id),at)
+        if checkpoint:
+            # Missing/old receipt or cache-validation failure disables staging
+            # of this response only. Preserve existing exact GTFS validation.
+            if status in ('fresh', 'refreshed') and checkpoints.fresh(at, time.time(), max_age, same_day):
+                checkpoint.save(date, kind, identity, data, at, status, validator)
+            else:
+                checkpoint.metrics['skipped'] += 1
+        return data, at, status
     cross_values = [os.environ.get('LINE_CROSS_DATE_MAX_AGE_SECONDS', ''),
                     os.environ.get('LINE_CROSS_DATE_LIST_CACHE_MAX_AGE_SECONDS', ''),
                     os.environ.get('LINE_CROSS_DATE_MAX_LEAD_DAYS', '')]
@@ -401,7 +714,7 @@ def generate(args):
     if cross_enabled:
         try:
             rows, receipt, status = get(args.base_url, 'routeStops', receipt=True, proof=True)
-        except (BudgetExhausted, RateLimited, OriginRejected):
+        except (BudgetExhausted, RateLimited, OriginRejected, LocalStaticDeferred):
             raise
         except RuntimeError:
             rows, receipt, status = None, None, None
@@ -443,7 +756,7 @@ def generate(args):
                 and ((cache == 'refreshed' and at >= pass_started) or
                      (cache == 'fresh' and list_admit > 0 and now-at <= list_admit)))
     try:
-        for offset in range(args.days):
+        def collect_date(offset):
             date = (first + dt.timedelta(days=offset)).isoformat()
             # Lists near service and at the far end of the rolling horizon are
             # always checked. Other dates rotate and expire on physical receipt age.
@@ -454,8 +767,8 @@ def generate(args):
             dates_receipts, selected, reused = {}, [], {}
             for route in route_ids:
                 old = old_lists.get(route)
-                required = list_mode == 'all' or list_due or due or not old or not old['fresh']
-                extra = not required and route in promoted and promoted_used[route] < extra_limit
+                required = list_mode == 'all' or list_due or due or not old or not old['fresh'] or any(not old or old['at']<=e['at'] for e in events_for(date,route))
+                extra = not required and route in promoted and (promotion_ledger.claim(route,date) if promotion_ledger else promoted_used[route] < extra_limit)
                 if required or extra:
                     selected.append(route)
                     if extra:
@@ -464,8 +777,10 @@ def generate(args):
                 else:
                     reused[route] = old['items']; dates_receipts[route] = old['at']
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-                results = list(pool.map(lambda route: get(args.base_url, 'trips',
-                    {'organizationAppId': operator_id, 'routeAppId': route, 'date': date}, receipt=True, proof=True), selected))
+                results = list(pool.map(lambda route: exact_fetch('list', date, route, 'trips',
+                    {'organizationAppId': operator_id, 'routeAppId': route, 'date': date},
+                    lambda items: checkpoints.validate_list(date, route, items, patterns.instant), list_ttl,
+                    list_mode == 'all' or list_due or due or route in promoted or bool(events_for(date,route))), selected))
             verified_routes = set()
             for route, (items, at, cache_status) in zip(selected, results):
                 if list_verified(at, cache_status):
@@ -475,6 +790,7 @@ def generate(args):
                 old = old_lists.get(route)
                 if old and not same_list(old['items'], items):
                     promoted.add(route)
+                    if promotion_ledger:promotion_ledger.mark(route)
                     incremental_metrics['changedRouteLists'] += 1
                 reused[route] = items; dates_receipts[route] = at
             per_route = [reused[route] for route in route_ids]
@@ -492,7 +808,10 @@ def generate(args):
             fresh_cache = {}
             def fetch_details(items):
                 def detail(trip):
-                    arrivals, at, cache_status = get(args.base_url, 'arrivals', {'organizationAppId': operator_id, 'serviceJourneyAppId': trip['iIdExpedicion'], 'date': date}, receipt=True, proof=True)
+                    arrivals, at, cache_status = exact_fetch('arrival', date, trip, 'arrivals',
+                        {'organizationAppId': operator_id, 'serviceJourneyAppId': trip['iIdExpedicion'], 'date': date},
+                        lambda items: checkpoints.validate_arrivals(date, trip, items, stop_lookup, patterns.instant, route_stops.get(trip['iIdLineaTrayecto'])),
+                        reuse_seconds, offset == 0 or due or static_mode == 'exact')
                     fresh_cache[trip['iIdExpedicion']] = cache_status
                     fresh_receipts[trip['iIdExpedicion']] = at
                     shape = geometry[trip['iIdLineaTrayecto']]
@@ -521,7 +840,7 @@ def generate(args):
                 for trip in scheduled:
                     tid = trip['iIdExpedicion']
                     old = seed.get(tid)
-                    if old is not None and same_journey(old[0]['trip'], trip):
+                    if old is not None and same_journey(old[0]['trip'], trip) and not any(e['kind']=='arrival' and e.get('tripId')==tid and old[1]<=e['at'] for e in events_for(date,trip['iIdLineaTrayecto'])):
                         retained[tid] = {'trip': trip, 'arrivals': old[0]['arrivals'], 'shape': geometry[trip['iIdLineaTrayecto']]}
                         timestamps[tid] = old[1]
                     else:
@@ -595,6 +914,16 @@ def generate(args):
                 seen.add(route)
             (stage / (date + '.json')).write_text(json.dumps(snapshot, ensure_ascii=False, separators=(',', ':')), encoding='utf8')
             print(f'{line_id} {date}: {len(details)} trips', flush=True)
+        if work_date:
+            collect_date(work_offset)
+            snap=json.loads((stage/(work_date+'.json')).read_text(encoding='utf8'))
+            context={'sourceNamespace':work_namespace,'fingerprint':fingerprint,'line':line,'operator':operator,'routes':route_list,'geometry':geometry}
+            doc={'sourceNamespace':work_namespace,'fingerprint':fingerprint,'date':work_date,'snapshot':snap,'listReceivedAt':list_fetched_at[work_date],'arrivalReceivedAt':arrival_fetched_at[work_date],'pendingRouteIds':sorted((promotion_ledger.remaining() if promotion_ledger else {r for r in promoted if promoted_used[r]<extra_limit}) if list_mode=='rolling' else [])}
+            date_work.save_date(destination,context,doc,first,args.days,time.time(),**policy)
+            shutil.rmtree(stage,ignore_errors=True)
+            print(json.dumps({'lineId':line_id,'dateWork':True,'date':work_date,'published':False}),flush=True);return
+        for offset in range(args.days):
+            collect_date(offset)
         # Repair every derived instance of a quarantined key, including earlier dates.
         for date, inferred in cross_by_date.items():
             affected = {tid for tid, key in inferred.items() if key in evidence.quarantine}
@@ -654,44 +983,7 @@ def generate(args):
             inferred_by_date[date] = {key: ids for key, ids in groups.items() if key not in quarantine}
             snapshot_path.write_text(json.dumps(snapshot, ensure_ascii=False, separators=(',', ':')), encoding='utf8')
         # Assemble the ZIP only after all dates and fallbacks have been checked.
-        for offset in range(args.days):
-            date = (first + dt.timedelta(days=offset)).isoformat()
-            snapshot = json.loads((stage / (date + '.json')).read_text(encoding='utf8'))
-            details = snapshot['trips']
-            for entry in details:
-                entry['shape'] = geometry[entry['trip']['iIdLineaTrayecto']]
-            if details:
-                tables, _ = exporter.tables(snapshot)
-                if tables:
-                    for name, content in tables.items():
-                        rows = list(csv.reader(io.StringIO(content)))
-                        if name in ('trips.txt', 'stop_times.txt'):
-                            index = rows[0].index('trip_id')
-                            for row in rows[1:]:
-                                row[index] += '@' + date.replace('-', '')
-                        if name not in all_tables:
-                            all_tables[name] = rows
-                        elif name in ('trips.txt', 'stop_times.txt', 'calendar_dates.txt'):
-                            all_tables[name].extend(rows[1:])
-                        elif name in ('stops.txt', 'shapes.txt'):
-                            existing = {tuple(row) for row in all_tables[name][1:]}
-                            all_tables[name].extend(row for row in rows[1:] if tuple(row) not in existing)
-        if not all_tables:
-            raise ValueError('No trips available in requested range')
-        with zipfile.ZipFile(stage / 'gtfs-static.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
-            for name, rows in all_tables.items():
-                fields, data = list(rows[0]), rows[1:]
-                if name == 'stops.txt':
-                    fields.append('stop_code')
-                    data = [row + [str(stop_lookup[row[0]].get('sIdParada') or '')] for row in data]
-                if name == 'trips.txt':
-                    fields.append('trip_headsign')
-                    index = rows[0].index('shape_id')
-                    data = [row + [(route_lookup[row[index]].get('sTextoPI') or route_lookup[row[index]].get('sDenominacion') or '').strip()] for row in data]
-                output = io.StringIO(newline='')
-                writer = csv.writer(output, lineterminator='\n')
-                writer.writerows([fields, *data])
-                archive.writestr(name, output.getvalue())
+        assemble_static(stage, ((first + dt.timedelta(days=offset)).isoformat() for offset in range(args.days)), geometry, stop_lookup, route_lookup)
         optimization['netRequestsSaved'] = optimization['avoidedRequests'] - optimization['reusedRepairRequests']
         manifest = {'lineId': line_id, 'routeIds': route_ids, 'generationId': generation_id, 'dateFrom': first.isoformat(), 'dateTo': (first + dt.timedelta(days=args.days - 1)).isoformat(), 'counts': counts, 'operatorId': operator_id, 'fetchedAt': fetched_at, 'sourceFingerprint': fingerprint,
                     'arrivalFetchedAt': arrival_fetched_at, 'listFetchedAt': list_fetched_at,
@@ -701,6 +993,8 @@ def generate(args):
                     'crossDatePatterns': evidence.document() if cross_enabled else {},
                     'templateModelHash': model_hash, 'templateQuarantine': sorted(quarantine),
                     'templateInferred': inferred_by_date, 'templateMetrics': dict(optimization)}
+        if checkpoint:
+            manifest['checkpointMetrics'] = dict(checkpoint.metrics)
         (stage / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf8')
         subprocess.run(['node', str(ROOT / 'validate-line.mjs'), str(stage)], check=True)
         stage.rename(final)
@@ -721,9 +1015,13 @@ def generate(args):
                     except OSError as exc:
                         print(f'Cleanup deferred: {exc}', file=sys.stderr)
         print(json.dumps({'lineId': line_id, 'generationId': generation_id, 'totalTrips': sum(x['trips'] for x in counts), 'output': str(final)}, ensure_ascii=False), flush=True)
-    except BaseException:
+    except BaseException as exc:
+        if checkpoint and isinstance(exc, (ValueError, KeyError, TypeError, AttributeError, IndexError, subprocess.CalledProcessError)):
+            checkpoint.invalidate_touched()
         shutil.rmtree(stage, ignore_errors=True)
         raise
+    finally:
+        if checkpoint: checkpoint.close()
 
 
 def main():
@@ -736,6 +1034,9 @@ def main():
     p.add_argument('--operator')
     p.add_argument('--short-name')
     p.add_argument('--workers', type=int, choices=range(1, 5), default=3)
+    work=p.add_mutually_exclusive_group()
+    work.add_argument('--collect-date')
+    work.add_argument('--assemble-dates',action='store_true')
     args = p.parse_args()
     line_id = str(uuid.UUID(args.line))
     directory = Path(args.output) / line_id
@@ -761,6 +1062,9 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except LocalStaticDeferred as exc:
+        print(f'Local static work deferred: {exc}',file=sys.stderr)
+        sys.exit(79)
     except BudgetExhausted as exc:
         print(f'Generation deferred by origin budget until {exc}', file=sys.stderr)
         sys.exit(76)

@@ -200,7 +200,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    if(u.search.length>4096)return respond(400,{error:'query_too_large'});
    let body=''; try {for await(const chunk of req){body+=chunk;if(Buffer.byteLength(body)>65536)return respond(413,{error:'body_too_large'});} if(expected==='POST') JSON.parse(body); } catch{return respond(400,{error:'invalid_json'});}
    const key=path==='estimations'&&expected==='GET'&&[...u.searchParams].length===1&&uuid.test(u.searchParams.get('routePointAppId')||'')?'estimations:'+u.searchParams.get('routePointAppId'):JSON.stringify([expected,path,u.search,body]);
-   try {const result=await cached(key,kind,async()=>{const url=new URL(path,baseUrl.endsWith('/')?baseUrl:baseUrl+'/');url.search=u.search;const response=await originFetch(url,{method:expected,headers:expected==='POST'?{'content-type':'application/json'}:{},body:expected==='POST'?body:undefined,signal:AbortSignal.timeout(timeout)});const data=await response.json();if(!response.ok){const err=Error('origin_http_error');err.status=response.status;err.data=data;err.retryAfter=response.headers?.get?.('retry-after');throw err;}return data;});res.setHeader('X-Cache-Status',result.meta.cache);res.setHeader('X-Received-At',result.meta.receivedAt);return respond(200,result.data);} catch(e){if(e.code==='origin_circuit_open'){res.setHeader('X-Origin-Budget','cooldown');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code});}if(e.status===429&&e.retryAfter)res.setHeader('Retry-After',e.retryAfter);if(e.code?.startsWith('origin_') && e.status===503 && e.code!=='origin_budget_exhausted' && e.code!=='origin_access_blocked'){res.setHeader('X-Origin-Budget','unavailable');return respond(503,{error:e.code});}if(e.code==='origin_access_blocked'){return respond(403,{error:e.code});}if(e.code==='origin_budget_exhausted'){res.setHeader('X-Origin-Budget','exhausted');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code,resetAt:e.resetAt});}if(e.status)return respond(e.status,e.data || {error:e.code || e.message,...(e.code==='origin_rate_limited'&&e.resetAt?{retryAt:e.resetAt}:{})});return respond(502,{error:'origin_unavailable'});}
+   try {const result=await cached(key,kind,async()=>{const url=new URL(path,baseUrl.endsWith('/')?baseUrl:baseUrl+'/');url.search=u.search;const response=await originFetch(url,{method:expected,headers:expected==='POST'?{'content-type':'application/json'}:{},body:expected==='POST'?body:undefined,signal:AbortSignal.timeout(timeout)});const data=await response.json();if(!response.ok){const err=Error('origin_http_error');err.status=response.status;err.data=data;err.retryAfter=response.headers?.get?.('retry-after');throw err;}return data;});res.setHeader('X-Cache-Status',result.meta.cache);res.setHeader('X-Received-At',result.meta.receivedAt);return respond(200,result.data);} catch(e){if(e.status===429&&e.code?.startsWith('origin_static_')){res.setHeader('X-Origin-Admission','static_wait');if(e.retryAfter)res.setHeader('Retry-After',e.retryAfter);return respond(429,{error:e.code,retryAt:e.resetAt});}if(e.code==='origin_circuit_open'){res.setHeader('X-Origin-Budget','cooldown');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code});}if(e.status===429&&e.retryAfter)res.setHeader('Retry-After',e.retryAfter);if(e.code?.startsWith('origin_') && e.status===503 && e.code!=='origin_budget_exhausted' && e.code!=='origin_access_blocked'){res.setHeader('X-Origin-Budget','unavailable');return respond(503,{error:e.code});}if(e.code==='origin_access_blocked'){return respond(403,{error:e.code});}if(e.code==='origin_budget_exhausted'){res.setHeader('X-Origin-Budget','exhausted');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code,resetAt:e.resetAt});}if(e.status)return respond(e.status,e.data || {error:e.code || e.message,...(e.code==='origin_rate_limited'&&e.resetAt?{retryAt:e.resetAt}:{})});return respond(502,{error:'origin_unavailable'});}
   }
   // Preserve the generic line-feed URL used by existing clients.
   if (u.pathname.startsWith('/experimental/lines/')) u.pathname = u.pathname.replace('/experimental/lines/', '/gtfs/lines/');
@@ -246,9 +246,9 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
      try { return JSON.parse(await readFile(path.join(lineDataDir, name), 'utf8')); }
      catch (error) { if (error.code === 'ENOENT') return null; throw error; }
     };
-    const [lines, coverage, cooldown, blocked, selectionState] = await Promise.all([
+    const [lines, coverage, cooldown, blocked, selectionState, edfProgress] = await Promise.all([
      optional('.scheduler-status.json'), optional('.coverage.json'),
-     optional('.origin-cooldown.json'), optional('.origin-blocked.json'),optional('.selection-status.json')]);
+     optional('.origin-cooldown.json'), optional('.origin-blocked.json'),optional('.selection-status.json'),optional('.static-edf-status.json')]);
     const today=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Madrid',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(now()));
     let chosen=null,invalidSelection=false;
     try{chosen=selection();}catch{invalidSelection=true;}
@@ -263,7 +263,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
     const expected=ids?.length??(Array.isArray(chosen)?chosen.length:chosen==='all'||invalidSelection?null:0);
     return respond(200, {version:API_VERSION, schedulerEnabled:enabled.updates, lines:currentLines, coverage:known,
      progress:{expected,ready,expired,unknown:expected===null?null:Math.max(0,expected-ready-expired),updatedToday:updated,remainingToday:expected===null?null:Math.max(0,expected-updated)},
-     cooldownUntil:cooldown?.until || null, accessBlocked:Boolean(blocked)||originBudget.status().blocked, selection:currentSelection, selectionInvalid:invalidSelection, originBudget:originBudget.status()});
+     cooldownUntil:cooldown?.until || null, accessBlocked:Boolean(blocked)||originBudget.status().blocked, selection:currentSelection, selectionInvalid:invalidSelection, ...(process.env.LINE_STATIC_EDF_ENABLED==='true'&&edfProgress?{edfProgress}:{}), originBudget:originBudget.status()});
    } catch { return respond(503, {error:'status_unavailable'}); }
   }
   if (u.pathname.startsWith('/gtfs/lines/')) {
@@ -304,6 +304,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    if (e.code === 'origin_access_blocked') return respond(403,{error:e.code});
    if (e.code === 'origin_budget_exhausted') {res.setHeader('X-Origin-Budget','exhausted');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code,resetAt:e.resetAt});}
    if (e.status === 401 || e.status === 403) return respond(e.status,{error:'origin_access_rejected'});
+   if (e.status === 429 && e.code?.startsWith('origin_static_')) {res.setHeader('X-Origin-Admission','static_wait');if(e.retryAfter)res.setHeader('Retry-After',e.retryAfter);return respond(429,{error:e.code,retryAt:e.resetAt});}
    if (e.status === 429) { if (e.retryAfter) res.setHeader('Retry-After', e.retryAfter); return respond(429,{error:'origin_rate_limited',...(e.code==='origin_rate_limited'&&e.resetAt?{retryAt:e.resetAt}:{})}); }
    return respond(502,{error:'origin_unavailable'});}
  });
@@ -317,7 +318,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
  const port=numeric('PORT',3102);
  const supervisor=createSchedulerSupervisor({enabled:features().updates,
    group:schedulerProcessGroup,
-   spawn:()=>spawn('python3',[fileURLToPath(new URL('./feeds/line-scheduler.py',import.meta.url))],{
+   spawn:()=>spawn('python3',[fileURLToPath(new URL(process.env.LINE_STATIC_EDF_ENABLED==='true'?'./feeds/static-deadline-scheduler.py':'./feeds/line-scheduler.py',import.meta.url))],{
     detached:true,stdio:'inherit',env:{...process.env,LINE_AGGREGATE_ENABLED:String(features().aggregate),LINE_SOURCE_URL:process.env.LINE_SOURCE_URL||`http://127.0.0.1:${port}`}})});
  const server=createService({getWorkerStatus:supervisor.status});
  server.listen(port,process.env.HOST||'0.0.0.0',()=>{console.log(`Listening on ${port}`);supervisor.start();});

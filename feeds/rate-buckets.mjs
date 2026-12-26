@@ -43,13 +43,13 @@ function delayFor(s,k,required){
  const per=refill(s.profile,k);
  return per>0&&capacity(s.profile,k)>=required?Math.ceil((required-s.tokens[k])/per):null;
 }
-export function rateDecision(s,aux=false){
- const minimum=(aux?1+RESERVE:1)*UNIT;
+export function rateDecision(s,aux=false,staticLane=false){
+ const minimum=(aux||staticLane?1+RESERVE:1)*UNIT;
  const needs=[delayFor(s,'minute',minimum),delayFor(s,'hour',minimum)];if(aux)needs.push(delayFor(s,'aux',UNIT));
  return {allowed:needs.every(n=>n===0),waitMs:needs.some(n=>n===null)?null:Math.max(...needs)};
 }
-export function reserveRate(s,aux,day){
- if(!rateDecision(s,aux).allowed)throw Error('rate reservation without tokens');
+export function reserveRate(s,aux,day,staticLane=false){
+ if(!rateDecision(s,aux,staticLane).allowed)throw Error('rate reservation without tokens');
  const telemetry=s.auxTelemetry.day===day?s.auxTelemetry:{day,count:0};
  return {...s,lastReservationAt:s.at,tokens:{minute:s.tokens.minute-UNIT,hour:s.tokens.hour-UNIT,aux:s.tokens.aux-(aux?UNIT:0)},
   auxTelemetry:{day,count:telemetry.count+(aux?1:0)}};

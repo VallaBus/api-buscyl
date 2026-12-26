@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+const releaseVersion=JSON.parse(readFileSync(new URL('../package.json',import.meta.url),'utf8')).version;
 import { createService, proxyFetch } from '../fixtures/mock-service.mjs';
 
 const reply = (data,status=200,headers=new Headers()) => ({
@@ -69,9 +71,9 @@ test('versioned health and scheduler status remain compatible',async()=>{
   const base=await listen(app);
   try {
     const health=await fetch(base+'/v1/health').then(r=>r.json());
-    assert.equal(health.status,'ok');assert.equal(health.version,'1.0.7');
+    assert.equal(health.status,'ok');assert.equal(health.version,releaseVersion);
     assert.deepEqual(await fetch(base+'/health').then(r=>r.json()),health);
     const status=await fetch(base+'/v1/gtfs/status').then(r=>r.json());
-    assert.equal(status.version,'1.0.7');assert.ok(Array.isArray(status.coverage));
+    assert.equal(status.version,releaseVersion);assert.ok(Array.isArray(status.coverage));
   } finally {await close(app);}
 });

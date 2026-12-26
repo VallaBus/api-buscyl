@@ -30,6 +30,15 @@ def fixture(directory, line, generation, stop_name='Same stop'):
     p=Path(directory)/line/'current'; p.unlink(missing_ok=True); p.symlink_to(dest)
 
 class AggregateTests(unittest.TestCase):
+    def test_prepublication_metadata_failure_preserves_previous_pointer(self):
+        from gtfs_static import build_generation
+        with tempfile.TemporaryDirectory() as d:
+            fixture(d,A,'g1');root=Path(d)/'aggregate';zip1=Path(d)/A/'current/gtfs-static.zip'
+            first=build_generation({A:str(zip1)},[A],str(root),inputs={'dateFrom':DAY,'dateTo':DAY});prior=(root/'current.json').read_bytes()
+            def fail(gid,target):
+                self.assertTrue((target/'gtfs-static.zip').is_file());self.assertNotEqual(gid,first['generationId']);raise ValueError('metadata unavailable')
+            with self.assertRaisesRegex(ValueError,'metadata unavailable'):build_generation({A:str(zip1)},[A],str(root),inputs={'dateFrom':DAY,'dateTo':DAY,'new':True},before_publish=fail)
+            self.assertEqual((root/'current.json').read_bytes(),prior)
     def test_seed_dedup_generation_cache_and_preserve_pointer_on_failure(self):
         with tempfile.TemporaryDirectory() as d:
             fixture(d,A,'g1'); fixture(d,B,'g2')

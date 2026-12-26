@@ -71,9 +71,9 @@ def mapping(stop_ids,stops,municipalities):
         out.append({'stopId':sid,'municipality':next(iter(names))})
     return out,missing
 
-def current(directory):
-    root=Path(directory)/'aggregate'; pointer=json_file(root/'current.json',4096)
-    generation=pointer.get('generationId')
+def current(directory,generation_id=None):
+    root=Path(directory)/'aggregate'
+    generation=generation_id if generation_id is not None else json_file(root/'current.json',4096).get('generationId')
     if not isinstance(generation,str) or not GEN.fullmatch(generation):raise ValueError('Invalid aggregate generation')
     folder=root/'generations'/generation;manifest=json_file(folder/'manifest.json',MAX_METADATA_BYTES)
     digest=manifest.get('sha256'); file=folder/'gtfs-static.zip'
@@ -91,8 +91,8 @@ def current(directory):
     if not stops or len(stops)>MAX_RECORDS or manifest.get('tables',{}).get('stops.txt')!=len(stops):raise ValueError('Invalid aggregate stop count')
     return root,generation,digest,stops
 
-def build(directory,stops,municipalities):
-    root,generation,digest,stop_ids=current(directory)
+def build(directory,stops,municipalities,generation_id=None,source_receipts=None):
+    root,generation,digest,stop_ids=current(directory,generation_id)
     metadata=root/'metadata';metadata.mkdir(parents=True,exist_ok=True)
     # Only one writer; never edit immutable aggregate ZIP or manifest files.
     with (metadata/'.metadata.lock').open('a') as lock:
@@ -105,7 +105,9 @@ def build(directory,stops,municipalities):
         except (OSError,ValueError):prior=None
         if missing:
             raise ValueError(f'Incomplete stop metadata: {missing} unresolved')
-        if json_file(root/'current.json',4096).get('generationId')!=generation:raise ValueError('Aggregate changed during metadata build')
+        if generation_id is None:
+            if json_file(root/'current.json',4096).get('generationId')!=generation:raise ValueError('Aggregate changed during metadata build')
+        elif current(directory,generation_id)[2:]!=(digest,stop_ids):raise ValueError('Prepared aggregate changed during metadata build')
         document={'schemaVersion':1,'feedSha256':digest,'stops':records}
         payload=canonical(document)
         if len(payload)>MAX_METADATA_BYTES:raise ValueError('Stop metadata exceeds size limit')
@@ -113,6 +115,7 @@ def build(directory,stops,municipalities):
         receipt={'generationId':generation,'feedSha256':digest,'stopCount':len(records),
                  'topologySha256':sha(canonical(stops)),'municipalitiesSha256':sha(canonical(municipalities)),
                  'metadataSha256':sha(payload)}
+        if source_receipts is not None:receipt['sourceReceipts']=source_receipts
         # Keep document and proof together; one atomic write preserves the last
         # valid pair even if storage fails. Never expose the envelope at HTTP.
         envelope={'document':document,'provenance':receipt}

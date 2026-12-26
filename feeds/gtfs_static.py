@@ -86,7 +86,7 @@ def _merge(snapshots: dict[str, str], expected_line_ids: list[str]):
         raise AggregateError('foreign_key_failure: trips without stop_times')
     return merged, headers, dict(duplicate_counts)
 
-def build_generation(snapshots: dict[str, str], expected_line_ids: list[str], output_dir: str, inputs=None):
+def build_generation(snapshots: dict[str, str], expected_line_ids: list[str], output_dir: str, inputs=None, before_publish=None):
     """Validate all lines, write immutable content generation, then atomically swap pointer.
 
     `snapshots` must be a mapping of configured line ID to local, completed ZIP path.
@@ -130,6 +130,7 @@ def build_generation(snapshots: dict[str, str], expected_line_ids: list[str], ou
         finally:
             if stage.exists():
                 import shutil; shutil.rmtree(stage)
+    if before_publish is not None:before_publish(generation_id,target)
     _atomic_bytes(root / 'current.json', (json.dumps({'generationId': generation_id}) + '\n').encode())
     return {'generationId': generation_id, 'path': str(target / 'gtfs-static.zip'),
             'lineCount': len(expected_line_ids), 'tables': {n: len(merged[n]) for n in sorted(headers)},

@@ -113,7 +113,7 @@ export function createAggregateVerifier({lineDataDir,now=Date.now,getExpected=co
       const runtime=getRuntimeStatus(),worker=runtime.scheduler,budget=runtime.budget;
       const failedLine=Object.values(scheduler||{}).some(s=>['failed','blocked','budget_exhausted','deferred'].includes(s?.status));
       const workerFailed=worker?.enabled&&['restarting','circuit_open','stopped','cleaning','cleanup_blocked','stopping'].includes(worker.state);
-      const budgetBlocked=budget?.configured&&(budget.blocked||budget.remaining?.static===0||
+      const budgetBlocked=budget?.configured&&(budget.blocked||(!(budget.mode==='rate'&&budget.staticRate?.enabled===true)&&budget.remaining?.static===0)||
         (typeof budget.cooldownUntil==='number'&&budget.cooldownUntil>now())||
         (typeof budget.cooldownUntil==='string'&&Date.parse(budget.cooldownUntil)>now()));
       const retained=!!(last&&!['published','unchanged'].includes(last.status)||failedLine||workerFailed||budgetBlocked||m.inputs.dateFrom<today);
