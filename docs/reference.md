@@ -42,7 +42,7 @@ Elija los UUID de las líneas consultando `/v1/lines`. En el archivo `.env`:
 LINE_SELECTION=["00000000-0000-4000-8000-000000000001"]
 ```
 
-El UUID mostrado es sintético; use identificadores reales. `LINE_SELECTION=all` es una selección explícita de todas las líneas; sin selección o con `[]` no hay trabajadores. El catálogo se resuelve mediante la caché local de líneas y operadores, se valida y persiste. Un error o una selección inválida no sustituye el catálogo previo por datos parciales.
+El UUID mostrado es sintético; use identificadores reales. `LINE_SELECTION=all` es una selección explícita de todas las líneas; sin selección o con `[]` no hay trabajadores. El catálogo se resuelve mediante la caché local de líneas y operadores, se valida y persiste. Un error o una selección inválida no sustituye el catálogo previo por datos parciales; se reintenta a los 30 minutos.
 
 Se recomienda una selección pequeña. El modo `all` puede abarcar miles de líneas y la preparación completa puede superar ampliamente el presupuesto predeterminado. El planificador conserva el avance por línea y rota el punto de inicio entre días y presupuestos agotados. Los GTFS por línea pueden publicarse progresivamente; el agregado completo exige todas las líneas actualizadas satisfactoriamente en el mismo día y no se garantiza que toda la región pueda cubrirse con el presupuesto diario. El estado muestra cobertura conocida; nunca se presenta un agregado parcial como completo. Ajuste únicamente el presupuesto autorizado, no elimine el registro para reiniciar las cuotas.
 
