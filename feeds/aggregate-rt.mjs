@@ -1,4 +1,3 @@
-import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import gtfs from 'gtfs-realtime-bindings';
 import { mergeRealtimeFeeds, reconcileLinkedFeeds } from './realtime-merge.mjs';
@@ -6,7 +5,6 @@ import { createAggregateVerifier } from './aggregate-serve.mjs';
 import { freshStopPredictions } from './stop-predictions.mjs';
 const kinds=['vehicle-positions','trip-updates'];
 const codec=gtfs.transit_realtime.FeedMessage;
-const json=async file=>JSON.parse(await readFile(file,'utf8'));
 
 // Snapshot the *published* aggregate identity. Never associate RT from a new
 // per-line generation with the previous aggregate's static IDs.

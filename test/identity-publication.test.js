@@ -81,7 +81,7 @@ test('synthetic known truth: same static identity in decoded TU and VP, shadow a
 });
 test('negative evidence never becomes a link',()=>{
  const cases={
-  sameGPS: e=>{},changedGPSOldETA:e=>{e.estimates.forEach((x,i)=>x.dtHora=arrivals[i].dtHora);},
+  sameGPS: ()=>{},changedGPSOldETA:e=>{e.estimates.forEach((x,i)=>x.dtHora=arrivals[i].dtHora);},
   negativeDistance:e=>{e.estimates[0].iMetros=-1;},
   foreignGPS:e=>{e.positions={foreign:e.positions.variant};},
   malformedGPS:e=>{e.positions.variant[0].dLat=NaN;},

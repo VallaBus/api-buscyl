@@ -99,6 +99,30 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(calls,ids)
             self.assertEqual(json.loads((root/'.selection-cursor.json').read_text())['next'],0)
 
+    def test_failed_selection_is_retried_the_same_day_after_a_pause(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);lid='00000000-0000-4000-8000-000000000001'
+            status_file=root/'.selection-status.json'
+            def resolved(*args):
+                stamp=dt.datetime.now(dt.timezone.utc).isoformat()
+                doc=dict(version=1,selection=[lid],selectionKey=scheduler.line_selection.selection_key([lid]),
+                         entries=[dict(lineId=lid,operatorId='TEST',shortName='T1')],receipts=dict(lines=stamp,operators=stamp))
+                (root/'.resolved-selection.json').write_text(json.dumps(doc))
+                return doc
+            env=dict(LINE_DATA_DIR=directory,LINE_SELECTION=json.dumps([lid]))
+            done=type('Result', (), dict(returncode=0))()
+            with patch.dict(os.environ,env,clear=True),patch.object(scheduler.subprocess,'run',return_value=done) as run,patch.object(scheduler.line_selection,'resolve',side_effect=[OSError('offline'),resolved]) as resolve,patch('sys.argv',['scheduler','--once']),contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(scheduler.main(),1)
+                self.assertEqual(scheduler.main(),1)
+                self.assertEqual(resolve.call_count,1) # still inside the pause
+                state=json.loads(status_file.read_text());self.assertEqual(state['status'],'failed')
+                state['attemptedAt']=time.time()-1801;status_file.write_text(json.dumps(state))
+                resolve.side_effect=resolved
+                self.assertEqual(scheduler.main(),0)
+                self.assertEqual(scheduler.main(),0)
+                self.assertEqual(resolve.call_count,2) # a resolved day is not repeated
+                self.assertEqual(run.call_count,1)
+
     def test_cooldown_stops_the_pass(self):
         with tempfile.TemporaryDirectory() as directory:
             lines = [dict(lineId=f'00000000-0000-4000-8000-{n:012d}') for n in (1, 2)]

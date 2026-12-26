@@ -18,7 +18,6 @@ import urllib.parse
 import urllib.request
 import static_edf as edf
 import static_checkpoint as cp
-import static_date_work as work
 import night_topology as night
 import static_adaptive as adapt
 from gtfs_static import _atomic_bytes
@@ -114,7 +113,7 @@ def prepare_metadata(directory,base,namespace,deadline):
     """
     generator=load_module('edf_metadata_generator','generate-line.py');meta=load_module('edf_stop_metadata','stop-metadata.py')
     cache=str(Path(os.environ.get('LINE_SOURCE_CACHE_DIR',str(Path(directory)/'.source-cache')))/('dated-'+namespace))
-    previous=os.environ.get('LINE_STATIC_EDF_DEADLINE_UNIX');now=time.time()
+    previous=os.environ.get('LINE_STATIC_EDF_DEADLINE_UNIX')
     if deadline is not None:os.environ['LINE_STATIC_EDF_DEADLINE_UNIX']=str(deadline)
     try:
         stops,s_at=generator.dated_topology(base,'stops',cache,return_receipt=True,cache_only=deadline is None)
