@@ -171,7 +171,12 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
         try{
           let result;
           const deadline=Math.min(...dispatch.map(j=>j.expiry));
-          if(first.kind===ETA){counters.stopRefreshes++;result=await fetchEstimates(dispatch[0].id,deadline,dispatch[0].admissionClass);}
+          // Freeze the class and actual normal scopes before the physical call.
+          // Late joiners may receive the shared response but cannot create or
+          // widen matcher evidence, or relabel an already-started auxiliary call.
+          const dispatchProof=new Map(dispatch.map(j=>[j.key,{admissionClass:j.admissionClass,
+            scopes:linkMode==='disabled'?null:new Map([...j.contexts.values()].filter(c=>c.normalInterest).map(c=>[c.route,c.linkShapeIds===null||c.linkShapeIds===undefined?null:[...c.linkShapeIds]]))}]));
+          if(first.kind===ETA){counters.stopRefreshes++;result=await fetchEstimates(dispatch[0].id,deadline,dispatchProof.get(dispatch[0].key).admissionClass);}
           else{counters.positionRefreshes++;result=await fetchPositions(dispatch.map(j=>j.id),deadline);}
           if(stopped||!same(p,await current().catch(()=>null)))continue;
           const at=receipt(result,now(),maxAgeMs);
@@ -199,9 +204,10 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
               const superseded=Number.isFinite(entry.failureAt)&&entry.failureAt>=entry.at;
               // Auxiliary lookback never supplies a new positive linker round.
               // A repeat may retain eligibility, but cannot renew receipt time.
-              entry.linkEligible=valid&&!superseded&&j.admissionClass!=='auxiliary'&&
+              const proof=dispatchProof.get(j.key);
+              entry.linkEligible=valid&&!superseded&&proof.admissionClass!=='auxiliary'&&proof.scopes.size>0&&
                 (result.meta.cache==='refreshed'&&(!prior||entry.at>prior.at)||sameReceipt&&prior.linkEligible===true);
-              if(entry.linkEligible){entry.linkScopes=sameReceipt?prior.linkScopes:new Map([...j.contexts.values()].filter(c=>c.normalInterest).map(c=>[c.route,c.linkShapeIds??null]));}
+              if(entry.linkEligible){entry.linkScopes=sameReceipt?prior.linkScopes:proof.scopes;}
               if(entry.linkEligible&&result.meta.cache==='refreshed'&&!sameReceipt)linker.sourceChanged(j.kind,j.id,entry,prior);
               else if(!entry.linkEligible||!valid||superseded)linker.invalidateSource(j.kind,j.id);
             }
@@ -211,7 +217,7 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
             for(const context of j.contexts.values())materialize(j.kind,context.route,j.id,context.plan,entry);
           }
           if(linkMode!=='disabled'){
-            const affected=new Set(dispatch.filter(j=>j.admissionClass!=='auxiliary').flatMap(j=>[...j.contexts.keys()]));
+            const affected=new Set([...dispatchProof.values()].filter(j=>j.admissionClass!=='auxiliary').flatMap(j=>[...j.scopes.keys()]));
             for(const route of affected){try{
               const {feed,directory}=await getLineFeed(route);
               if(path.basename(directory)!==p.lineGenerations[route]||!same(p,await current())){linker.invalidate(route,true);continue;}

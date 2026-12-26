@@ -30,3 +30,25 @@ test('synthetic combined demand: native two normal physical rounds, auxiliary ca
   }finally{demand.stop();}
  }
 });
+
+test('synthetic late join cannot relabel physical auxiliary transport or broaden an in-flight wrong-shape scope',async()=>{
+ for(const scenario of ['auxiliary','wrong_scope']){let clock=base+100000,delta=-60,lon=.005,physical=0,auxCalls=0,gate=null,started,release;
+  const p={...cohort,lineGenerations:{[route]:'linegen'}};
+  const demand=createDemandRT({linkMode:'publish',now:()=>clock,batchMs:1000,getPublishedInputs:async()=>p,getLineFeed:async()=>({directory:'/data/linegen',feed:{
+   certificationPlan:async()=>plan,interestPlan:async r=>({known:r.kind==='stop-predictions'?r.stopIds:r.shapeIds,active:r.kind==='stop-predictions'?r.stopIds:r.shapeIds,predictions:()=>[]})}}),
+   getBudgetStatus:()=>({auxiliary:{remaining:50}}),fetchEstimates:async(stop,deadline,admissionClass)=>{physical++;if(admissionClass==='auxiliary')auxCalls++;if(gate&&stop===stops[0].iIdParada){started();await gate;gate=null;}return {data:round(clock,delta,lon).find(x=>x.id===stop).data,meta:{cache:'refreshed',receivedAt:new Date(clock).toISOString()}};},
+   fetchPositions:async()=>{physical++;return {data:{[shapeId]:round(clock,delta,lon).at(-1).data},meta:{cache:'refreshed',receivedAt:new Date(clock).toISOString()}};}});
+  const eta=(stopIds,additional={})=>({version:1,kind:'stop-predictions',routeId:route,stopIds,staticSha256:p.staticSha256,...additional});
+  const gps=()=>({version:1,kind:'vehicle-positions',routeId:route,shapeIds:[shapeId],staticSha256:p.staticSha256});
+  const output=async()=>{let response;await demand.serveLinked({method:'GET',headers:{}},{writeHead:()=>{},end:b=>{response=b;}},'trip-updates',()=>assert.fail('linked failed'));return codec.decode(response).entity;};
+  try{await demand.interest(eta(stops.map(s=>s.iIdParada)));await demand.interest(gps());await demand.drain();assert.equal(physical,4);assert.equal((await output()).length,0);
+   clock+=61000;delta=120;lon=.006;
+   const first=stops[0].iIdParada;const inflight=new Promise(r=>started=r);gate=new Promise(r=>release=r);
+   await demand.interest(eta([first],scenario==='auxiliary'?{shapeIds:[shapeId],admissionClass:'auxiliary'}:{shapeIds:[id(999)]}));
+   await demand.interest(eta(stops.slice(1).map(s=>s.iIdParada)));await demand.interest(gps());
+   const draining=demand.drain();await inflight;assert.equal(physical,5);
+   const late=await demand.interest(eta([first],{shapeIds:[shapeId]}));assert.equal(late.status,202);
+   release();await draining;assert.equal(physical,8);assert.equal(auxCalls,scenario==='auxiliary'?1:0);assert.equal((await output()).length,0,'late normal client cannot create a new linked round or shape scope');
+  }finally{if(release)release();demand.stop();}
+ }
+});
