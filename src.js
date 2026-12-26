@@ -1,3 +1,4 @@
+import {classifyTransportFailure,markTransientOrigin,transientOriginKind} from './feeds/transient-origin.mjs';
 import http from 'node:http';
 import https from 'node:https';
 import { SocksProxyAgent } from 'socks-proxy-agent';
@@ -72,7 +73,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
  const enabled=features();
  const entries=new Map(), inflight=new Map(), vehicles=new Map();
  async function originFetch(url, options, admissionClass) {
-  const response = await originBudget.fetch(url, options, fetchFn, admissionClass);
+  let response;try{response=await originBudget.fetch(url,options,fetchFn,admissionClass);}catch(error){throw markTransientOrigin(error,classifyTransportFailure(error,options?.signal));}
   const data = response.status === 429 ? {} : response.ok ? await response.json() : await response.json().catch(() => ({}));
   return {ok:response.ok, status:response.status, headers:response.headers, json:async()=>data};
  }
@@ -80,7 +81,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
  async function cached(key, kind, load) {
   const t=now(), old=entries.get(key); if(old && t-old.at<ttl[kind]) return {data:old.data,meta:{source:'origin',receivedAt:new Date(old.at).toISOString(),cache:'fresh'}};
   if(!inflight.has(key)) {
-   const pending=(async()=>{try {const data=await load(); const at=now(); entries.delete(key); entries.set(key,{data,at}); while(entries.size>maxEntries) entries.delete(entries.keys().next().value); return {data,meta:{source:'origin',receivedAt:new Date(at).toISOString(),cache:'refreshed'}};} catch(err) {const prev=entries.get(key); if(!err.status && prev && now()-prev.at<=ttl[kind]+staleMs) return {data:prev.data,meta:{source:'origin',receivedAt:new Date(prev.at).toISOString(),cache:'stale',warning:'origin_unavailable'}}; throw err;}})();
+   const pending=(async()=>{try {const data=await load(); const at=now(); entries.delete(key); entries.set(key,{data,at}); while(entries.size>maxEntries) entries.delete(entries.keys().next().value); return {data,meta:{source:'origin',receivedAt:new Date(at).toISOString(),cache:'refreshed'}};} catch(err) {const prev=entries.get(key); if(!err.status && prev && now()-prev.at<=ttl[kind]+staleMs){const meta={source:'origin',receivedAt:new Date(prev.at).toISOString(),cache:'stale',warning:'origin_unavailable'};const transient=transientOriginKind(err);if(transient)Object.defineProperty(meta,'transientFailure',{value:transient});return {data:prev.data,meta};} throw err;}})();
    inflight.set(key,pending); pending.finally(()=>inflight.delete(key)).catch(()=>{});
   } return inflight.get(key);
  }
@@ -109,16 +110,16 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    ...(stale ? {warning:'origin_unavailable'} : {})};
   // Non-enumerable internal metadata keeps all legacy/public JSON shapes and
   // the existing conservative aggregate timestamp byte-compatible.
-  Object.defineProperty(meta,'shapeReceipts',{value:Object.fromEntries(ids.map((id,i)=>[id,{present:results[i].data.present,receivedAt:results[i].meta.receivedAt,cache:results[i].meta.cache}]))});
+  Object.defineProperty(meta,'shapeReceipts',{value:Object.fromEntries(ids.map((id,i)=>[id,{present:results[i].data.present,receivedAt:results[i].meta.receivedAt,cache:results[i].meta.cache,transientFailure:results[i].meta.transientFailure}]))});
   return {data,meta};
  }
  async function upstream(path, params, body,deadline,admissionClass) {
   const url=new URL(path,baseUrl.endsWith('/')?baseUrl:baseUrl+'/'); for(const [k,v] of Object.entries(params))url.searchParams.set(k,v);
   const remaining=deadline===undefined?timeout:Math.min(timeout,Math.ceil(deadline-now()));
-  if(!(remaining>0))throw Error('demand_expired');
+  if(!(remaining>0))throw markTransientOrigin(Error('demand_expired'),'queue');
   const response=await originFetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(remaining)},admissionClass);
   if(!response.ok) { const error = Error(`origin_http_${response.status}`); error.status = response.status;
-   error.retryAfter = response.headers?.get?.('retry-after'); throw error; } return response.json();
+   error.retryAfter = response.headers?.get?.('retry-after'); throw markTransientOrigin(error,response.status===429||response.status>=500&&response.status<=599?'http':null); } return response.json();
  }
  function validate(name, query){
   const spec=specs[name]; if(!spec) return null; const p={}; for(const key of spec[1]) {const v=query.get(key); if(!v || v.length>128) throw Error(`Invalid ${key}`); if(['routeAppId','routePointAppId','serviceJourneyAppId'].includes(key) && !uuid.test(v))throw Error(`Invalid ${key}`); if(key==='organizationAppId'&&!/^[A-Za-z0-9_-]{1,32}$/.test(v))throw Error(`Invalid ${key}`); if(key==='date') {const d=new Date(v+'T00:00:00Z');if(!/^\d{4}-\d{2}-\d{2}$/.test(v)||!Number.isFinite(d.getTime())||d.toISOString().slice(0,10)!==v)throw Error('Invalid date');} p[key]=v; } return {spec,p};

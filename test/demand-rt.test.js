@@ -249,3 +249,93 @@ test('scoped GPS uses exact per-shape receivedAt/presence rather than legacy bat
   t=clock+91000;r=await f.c.interest(cachedGps(A,VA));assert.equal(r.body.status,'fresh');assert.equal(r.body.positions[0].ageSeconds,86);assert.equal(r.body.receivedAt,iso(clock+5000));t=clock+96000;r=await f.c.interest(cachedGps(A,VA));assert.equal(r.body.status,'unavailable');assert.equal(calls,1);
  }finally{f.c.stop();}
 });
+
+test('typed transient GPS failure retains exact positive only through original 90s, normal exact and pure cache agree',async()=>{
+ let t=clock,calls=0,mode='positive';const {markTransientOrigin}=await import('../feeds/transient-origin.mjs');
+ const f=fixture({now:()=>t,fetchPositions:async variants=>{calls++;if(mode==='transient')throw markTransientOrigin(Error('transport deadline'),'network');return{data:Object.fromEntries(variants.map(v=>[v,[{sCostado:'positive',dLat:41,dLong:-4}]])),meta:{cache:'refreshed',receivedAt:iso(t)}};}});
+ try{
+  await f.c.interest(gps(A,[VA]));await f.c.drain();let r=await f.c.interest(cachedGps());assert.equal(r.body.status,'fresh');assert.equal(r.body.coverage.retained,undefined);assert.equal(r.body.receivedAt,iso(clock));
+  t+=61000;mode='transient';r=await f.c.interest(gps(A,[VA]));assert.equal(r.status,202);assert.equal(r.body.status,'pending');assert.equal(r.body.coverage.retained,true);assert.equal(r.body.coverage.retainedReason,'pending');assert.equal(r.body.receivedAt,iso(clock));await f.c.drain();const state=f.c.status();
+  for(let i=0;i<100;i++){r=await f.c.interest(cachedGps());assert.equal(r.status,200);assert.equal(r.body.status,'unavailable');assert.equal(r.body.coverage.retained,true);assert.equal(r.body.coverage.retainedReason,'network');assert.equal(r.body.coverage.partial,true);assert.deepEqual(r.body.coverage.availableShapeIds,[VA]);assert.equal(r.body.receivedAt,iso(clock));assert.equal(r.body.positions[0].receivedAt,iso(clock));assert.equal(r.body.positions[0].ageSeconds,61);}
+  assert.deepEqual(f.c.status(),state);assert.equal(calls,2);r=await f.c.interest(gps(A,[VA]));assert.equal(r.body.status,'unavailable');assert.equal(r.body.coverage.retained,true);assert.equal(r.body.receivedAt,iso(clock));const legacy=await f.c.interest(gps(A));assert.equal(legacy.body.status,'fresh');assert.equal(legacy.body.coverage.retained,undefined);assert.equal(legacy.body.positions[0].receivedAt,iso(clock));assert.equal(calls,2);
+  t=clock+90000;r=await f.c.interest(cachedGps());assert.equal(r.body.positions[0].ageSeconds,90);assert.equal(r.body.coverage.retained,true);t++;r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.equal(r.body.coverage.retained,undefined);assert.equal(r.body.receivedAt,undefined);assert.deepEqual(r.body.positions,[]);assert.equal(calls,2);
+ }finally{f.c.stop();}
+});
+test('unsafe GPS evidence remains sticky across subsequent typed transient, but newer authoritative [] clears',async()=>{
+ let t=clock,mode='positive',calls=0;const {markTransientOrigin}=await import('../feeds/transient-origin.mjs');
+ const f=fixture({now:()=>t,ttlMs:1000,negativeMs:1000,fetchPositions:async variants=>{calls++;if(mode==='denied')throw Object.assign(Error('forbidden'),{status:403});if(mode==='transient')throw markTransientOrigin(Error('retry'),'http');return{data:Object.fromEntries(variants.map(v=>[v,mode==='empty'?[]:[{sCostado:'positive',dLat:41,dLong:-4}]])),meta:{cache:'refreshed',receivedAt:iso(t)}};}});
+ try{
+  await f.c.interest(gps(A,[VA]));await f.c.drain();t+=2000;mode='denied';await f.c.interest(gps(A,[VA]));await f.c.drain();let r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.deepEqual(r.body.positions,[]);assert.equal(r.body.coverage.retained,undefined);
+  t+=1100;mode='transient';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.deepEqual(r.body.positions,[]);assert.equal(r.body.coverage.retained,undefined);assert.equal(r.body.receivedAt,undefined);
+  t+=1100;mode='empty';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.status,'fresh');assert.deepEqual(r.body.positions,[]);assert.equal(r.body.receivedAt,iso(t));assert.equal(r.body.coverage.retained,undefined);
+  t+=1100;mode='transient';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.equal(r.body.receivedAt,undefined);assert.equal(r.body.coverage.retained,undefined);assert.equal(calls,5);
+ }finally{f.c.stop();}
+});
+test('GPS stale fallback needs typed provenance, exact positive receipt and unchanged raw body; unknown stale/mismatch fail closed',async()=>{
+ let t=clock,mode='positive',calls=0;const positive=[{sCostado:'positive',dLat:41,dLong:-4}];
+ const f=fixture({now:()=>t,ttlMs:1000,negativeMs:1000,fetchPositions:async()=>{calls++;if(mode==='positive')return{data:{[VA]:positive},meta:{cache:'refreshed',receivedAt:iso(t)}};return{data:{[VA]:mode==='contradictory'?[{sCostado:'positive',dLat:42,dLong:-4}]:positive},meta:{cache:'stale',receivedAt:iso(clock),shapeReceipts:{[VA]:{present:true,receivedAt:iso(clock),cache:'stale',transientFailure:mode==='unknown'?undefined:'network'}}}};}});
+ try{
+  await f.c.interest(gps(A,[VA]));await f.c.drain();t+=2000;mode='trusted';await f.c.interest(gps(A,[VA]));await f.c.drain();let r=await f.c.interest(cachedGps());assert.equal(r.body.coverage.retained,true);assert.equal(r.body.receivedAt,iso(clock));assert.equal(r.body.positions[0].ageSeconds,2);
+  t+=1100;mode='contradictory';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.coverage.retained,undefined);assert.deepEqual(r.body.positions,[]);
+  t+=1100;mode='trusted';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.coverage.retained,undefined);assert.deepEqual(r.body.positions,[]);assert.equal(calls,4);
+ }finally{f.c.stop();}
+ // A stale flag alone is never provenance, even when body/receipt match.
+ let now=clock,stale=false;const q=fixture({now:()=>now,ttlMs:1000,fetchPositions:async()=>({data:{[VA]:positive},meta:{cache:stale?'stale':'refreshed',receivedAt:iso(clock),shapeReceipts:{[VA]:{present:true,receivedAt:iso(clock),cache:stale?'stale':'refreshed'}}}})});
+ try{await q.c.interest(gps(A,[VA]));await q.c.drain();now+=2000;stale=true;await q.c.interest(gps(A,[VA]));await q.c.drain();const r=await q.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.equal(r.body.coverage.retained,undefined);assert.deepEqual(r.body.positions,[]);}finally{q.c.stop();}
+});
+test('GPS omitted/malformed or contradictory same receipt cannot revive; local rate refusal retains and generation clears',async()=>{
+ let t=clock,mode='positive',calls=0;const positive=[{sCostado:'positive',dLat:41,dLong:-4}];
+ const f=fixture({now:()=>t,ttlMs:1000,negativeMs:1000,fetchPositions:async()=>{calls++;const meta={cache:'refreshed',receivedAt:iso(mode==='old'||mode==='contradictory'?clock:t)};if(mode==='missing')return{data:{[VA]:[]},meta:{...meta,shapeReceipts:{[VA]:{present:false,receivedAt:iso(t),cache:'refreshed'}}}};return{data:{[VA]:mode==='contradictory'?[{sCostado:'positive',dLat:42,dLong:-4}]:positive},meta};}});
+ try{
+  await f.c.interest(gps(A,[VA]));await f.c.drain();t+=1100;f.block({mode:'rate',remaining:{total:0,realtime:0}});let r=await f.c.interest(gps(A,[VA]));assert.equal(r.status,200);assert.equal(r.body.status,'unavailable');assert.equal(r.body.coverage.retainedReason,'budget');assert.equal(r.body.receivedAt,iso(clock));assert.equal(calls,1);f.block({});
+  mode='contradictory';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.coverage.retained,undefined);assert.deepEqual(r.body.positions,[]);
+  t+=1100;mode='old';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.deepEqual(r.body.positions,[]);
+  t+=1100;mode='positive';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.status,'fresh');assert.equal(r.body.receivedAt,iso(t));
+  t+=1100;mode='missing';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.equal(r.body.receivedAt,undefined);assert.deepEqual(r.body.positions,[]);
+  t+=1100;mode='old';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.equal(r.body.receivedAt,undefined);assert.deepEqual(r.body.positions,[]);
+  f.change();r=await f.c.interest(cachedGps(A,VA,{staticSha256:'b'.repeat(64)}));assert.equal(r.body.status,'unavailable');assert.equal(r.body.receivedAt,undefined);assert.equal(calls,6);
+ }finally{f.c.stop();}
+});
+
+test('retained GPS is suppressed by cross-shape vehicle conflict; queue expiry retains without transport; generation change clears',async()=>{
+ let t=clock,calls=0,mode='positive';const {markTransientOrigin}=await import('../feeds/transient-origin.mjs');
+ const f=fixture({now:()=>t,ttlMs:1000,negativeMs:1000,queueExpiryMs:1000,fetchPositions:async variants=>{calls++;if(mode==='transient')throw markTransientOrigin(Error('transport'),'network');return{data:Object.fromEntries(variants.map(v=>[v,[{sCostado:'same',dLat:v===VA?41:42,dLong:-4}]])),meta:{cache:'refreshed',receivedAt:iso(t)}};}});
+ try{
+  await f.c.interest(gps(A,[VA]));await f.c.drain();t+=1100;await f.c.interest(gps(A,[VA]));t+=1100;await f.c.drain();let r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.equal(r.body.coverage.retainedReason,'queue');assert.equal(r.body.receivedAt,iso(clock));assert.equal(calls,1);
+  mode='transient';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.coverage.retainedReason,'network');assert.equal(calls,2);
+  mode='positive';await f.c.interest(gps(B,[VB]));await f.c.drain();for(const [route,shape] of [[A,VA],[B,VB]]){r=await f.c.interest(cachedGps(route,shape));assert.equal(r.body.coverage.retained,undefined);assert.deepEqual(r.body.positions,[]);}assert.equal(calls,3);
+  f.change();r=await f.c.interest(cachedGps(A,VA,{staticSha256:'b'.repeat(64)}));assert.equal(r.body.status,'unavailable');assert.equal(r.body.receivedAt,undefined);assert.equal(calls,3);
+ }finally{f.c.stop();}
+});
+test('private failure classifications reject unknown, authority mismatch and access denial even if network-like',async()=>{
+ const {classifyTransportFailure,markTransientOrigin,transientOriginKind}=await import('../feeds/transient-origin.mjs');
+ assert.equal(classifyTransportFailure(Error('timeout'),{}),null);
+ assert.equal(classifyTransportFailure(Object.assign(Error('forbidden'),{status:403,code:'ECONNRESET'}),{}),null);
+ assert.equal(classifyTransportFailure(Object.assign(Error('authority'),{code:'origin_authority_unavailable',cause:{code:'ECONNRESET'}}),{}),null);
+ assert.equal(classifyTransportFailure(Object.assign(Error('timeout'),{name:'TimeoutError'}),{aborted:false}),null);
+ assert.equal(classifyTransportFailure(Object.assign(Error('timeout'),{name:'TimeoutError'}),{aborted:true}), 'network');
+ assert.equal(classifyTransportFailure(Object.assign(Error('socket'),{cause:{code:'UND_ERR_SOCKET'}}),{}),'network');
+ const e=Error('arbitrary HTTP status');e.status=503;assert.equal(transientOriginKind(e),null);assert.equal(transientOriginKind(markTransientOrigin(e,'http')),'http');
+});
+
+test('new verified empty supersedes late older positive and subsequent transient within original lifetime',async()=>{
+ let t=clock,mode='positive',calls=0;const {markTransientOrigin}=await import('../feeds/transient-origin.mjs');const row={sCostado:'positive',dLat:41,dLong:-4};
+ const f=fixture({now:()=>t,ttlMs:1000,negativeMs:1000,fetchPositions:async()=>{calls++;if(mode==='transient')throw markTransientOrigin(Error('transport'),'network');return{data:{[VA]:mode==='empty'?[]:[row]},meta:{cache:'refreshed',receivedAt:iso(mode==='late'?clock:t)}};}});
+ try{
+  await f.c.interest(gps(A,[VA]));await f.c.drain();assert.equal((await f.c.interest(cachedGps())).body.status,'fresh');
+  t+=1100;mode='empty';await f.c.interest(gps(A,[VA]));await f.c.drain();let r=await f.c.interest(cachedGps());assert.equal(r.body.status,'fresh');assert.deepEqual(r.body.positions,[]);assert.equal(r.body.receivedAt,iso(t));
+  t+=1100;mode='late';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.deepEqual(r.body.positions,[]);assert.equal(r.body.receivedAt,undefined);
+  t+=1100;mode='transient';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.equal(r.body.coverage.retained,undefined);assert.equal(r.body.receivedAt,undefined);assert.deepEqual(r.body.positions,[]);
+  t+=1100;mode='positive';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.status,'fresh');assert.equal(r.body.receivedAt,iso(t));assert.equal(calls,5);
+ }finally{f.c.stop();}
+});
+test('same receipt semantic conflict after raw eviction is rejected by generation-scoped high-water proof',async()=>{
+ let t=clock,mode='first',calls=0;const {markTransientOrigin}=await import('../feeds/transient-origin.mjs');
+ const f=fixture({now:()=>t,ttlMs:1000,negativeMs:1000,maxQueue:1,maxEntries:1,maxContexts:2,fetchPositions:async variants=>{calls++;const v=variants[0];if(mode==='transient')throw markTransientOrigin(Error('transport'),'network');return{data:{[v]:[{sCostado:'vehicle-'+v,dLat:v===VA&&mode==='conflict'?42:41,dLong:-4}]},meta:{cache:'refreshed',receivedAt:iso(v===VA&&mode==='conflict'?clock:t)}};}});
+ try{
+  await f.c.interest(gps(A,[VA]));await f.c.drain();assert.equal((await f.c.interest(cachedGps())).body.status,'fresh');
+  t+=100;await f.c.interest(gps(B,[VB]));await f.c.drain();assert.equal(calls,2); // raw VA evicted, materialized VA still exact
+  t+=1100;mode='conflict';await f.c.interest(gps(A,[VA]));await f.c.drain();let r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.deepEqual(r.body.positions,[]);assert.equal(r.body.receivedAt,undefined);
+  t+=1100;mode='transient';await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.equal(r.body.coverage.retained,undefined);assert.deepEqual(r.body.positions,[]);assert.equal(calls,4);
+ }finally{f.c.stop();}
+});

@@ -1,5 +1,6 @@
+import {isTransientOriginKind,transientBudgetReason,transientOriginKind} from './transient-origin.mjs';
 import path from 'node:path';
-import { timingSafeEqual } from 'node:crypto';
+import {createHash,timingSafeEqual} from 'node:crypto';
 import gtfs from 'gtfs-realtime-bindings';
 import { freshStopPredictions } from './stop-predictions.mjs';
 import {createDemandLinker} from './demand-linker.mjs';
@@ -82,9 +83,9 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
   let generation=null,stopped=false,busy=false,timer=null,rateWindow=-1,rateCount=0;
   let counters={interests:0,queued:0,coalesced:0,expired:0,failed:0,stopRefreshes:0,positionRefreshes:0};
   const linker=createDemandLinker({mode:linkMode,now,maxAgeMs});
-  const raw=new Map(), materialized=new Map(), pending=new Map(), attempts=new Map();
+  const raw=new Map(), materialized=new Map(), pending=new Map(), attempts=new Map(),gpsUnsafeReceipts=new Map(),gpsNewestReceipts=new Map();let gpsProofBlocked=false;
   function same(a,b){return !!a&&!!b&&a.generationId===b.generationId&&a.staticSha256===b.staticSha256;}
-  function reset(p){if(!same(generation,p)){generation=p;raw.clear();materialized.clear();pending.clear();linker.reset(p);}}
+  function reset(p){if(!same(generation,p)){generation=p;raw.clear();materialized.clear();pending.clear();gpsUnsafeReceipts.clear();gpsNewestReceipts.clear();gpsProofBlocked=false;linker.reset(p);}}
   async function current(){
     try{const p=await getPublishedInputs();
       if(!p?.generationId||!HEX.test(p.staticSha256||'')||!Array.isArray(p.expected))throw Error('invalid_generation');
@@ -128,28 +129,61 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
   }
   function materialize(kind,route,id,plan,entry){
     const rows=rowsFor(kind,route,id,plan,entry);
-    boundedSet(materialized,contextKey(kind,route,id),{kind,route,id,at:entry.at,rows,sourceValid:entry.sourceValid,realShapes:entry.realShapes,scopedAt:entry.scopedAt,failureAt:entry.failureAt,failureReason:entry.failureReason},maxContexts);
+    boundedSet(materialized,contextKey(kind,route,id),{kind,route,id,at:entry.at,rows,sourceValid:entry.sourceValid,realShapes:entry.realShapes,scopedAt:entry.scopedAt,scopedDigest:entry.scopedDigest,failureAt:entry.failureAt,failureReason:entry.failureReason,failureTransient:entry.failureTransient,unsafeFailureAt:entry.unsafeFailureAt},maxContexts);
     return rows;
   }
   function schedule(){
     if(stopped||busy||timer||!pending.size)return;
     timer=setTimeout(()=>{timer=null;void drain();},batchMs);timer.unref?.();
   }
-  function failure(k,reason='source_error'){
-    const at=now();guard(k,at+negativeMs,reason);counters.failed++;
-    // A newer failed refresh supersedes a successful empty receipt as proof
-    // for auxiliary admission, even after the negative retry guard expires or
-    // another normal read re-materializes the still-age-valid raw receipt.
-    const mark=entry=>{if(entry&&entry.at<=at){entry.failureAt=at;entry.failureReason=reason;}};
+  // Keep unsafe receipt cutoffs even when a contradictory entry is removed
+  // or raw/materialized maps evict it. Expire cutoffs only once all such
+  // receipts are too old to serve; overload fails closed for this generation.
+  function quarantineGps(k,at){
+    if(!k.startsWith(GPS+':'))return;
+    for(const [id,t] of gpsUnsafeReceipts)if(t<at-maxAgeMs)gpsUnsafeReceipts.delete(id);
+    if(!gpsUnsafeReceipts.has(k)&&gpsUnsafeReceipts.size>=maxEntries*4){gpsProofBlocked=true;return;}
+    gpsUnsafeReceipts.set(k,Math.max(gpsUnsafeReceipts.get(k)??-Infinity,at));
+  }
+  // The newest verified exact shape receipt survives raw/context eviction, so
+  // a late older positive cannot supersede a newer authoritative empty. Digest
+  // canonical vehicle identity/coordinates rather than response ordering.
+  function recordGpsReceipt(k,data,at){
+    const digest=createHash('sha256').update(JSON.stringify([...new Map(data.map(x=>[String(x.sCostado),[String(x.sCostado),x.dLat,x.dLong]])).values()].sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0))).digest('hex');
+    for(const [id,r] of gpsNewestReceipts)if(r.at<now()-maxAgeMs)gpsNewestReceipts.delete(id);
+    const prior=gpsNewestReceipts.get(k);
+    if(prior&&(at<prior.at||at===prior.at&&digest!==prior.digest)){quarantineGps(k,now());return null;}
+    if(!prior&&gpsNewestReceipts.size>=maxEntries*4){gpsProofBlocked=true;return null;}
+    if(!prior||at>prior.at)gpsNewestReceipts.set(k,{at,digest});
+    return digest;
+  }
+  function markFailure(k,reason,transient=null){
+    const at=now(),gps=k.startsWith(GPS+':');
+    if(gps&&!isTransientOriginKind(transient))quarantineGps(k,at);
+    // Record a sticky unsafe failure separately from the latest one. A later
+    // transient refusal cannot resurrect an invalidated positive receipt.
+    const mark=entry=>{if(entry&&entry.at<=at){entry.failureAt=at;entry.failureReason=reason;
+      if(gps){entry.failureTransient=isTransientOriginKind(transient)?transient:null;
+        if(!entry.failureTransient)entry.unsafeFailureAt=Math.max(entry.unsafeFailureAt??-Infinity,at);}}};
     mark(raw.get(k));
     for(const entry of materialized.values())if(key(entry.kind,entry.id)===k)mark(entry);
+  }
+  function failure(k,reason='source_error',transient=null){
+    const at=now();guard(k,at+negativeMs,reason);counters.failed++;
+    // ETA's fetched-no-ETA proof still rejects any superseding failure.
+    markFailure(k,reason,transient);
     if(linkMode!=='disabled'){const split=k.indexOf(':');linker.invalidateSource(k.slice(0,split),k.slice(split+1));}
   }
   function preserveFailure(k,entry){
-    const keep=old=>{if(Number.isFinite(old?.failureAt)&&old.failureAt>=entry.at&&
-      (!Number.isFinite(entry.failureAt)||old.failureAt>entry.failureAt)){
-      entry.failureAt=old.failureAt;entry.failureReason=old.failureReason;
-    }};
+    const gps=k.startsWith(GPS+':');
+    const keep=old=>{
+      if(Number.isFinite(old?.failureAt)&&old.failureAt>=entry.at&&
+        (!Number.isFinite(entry.failureAt)||old.failureAt>entry.failureAt)){
+        entry.failureAt=old.failureAt;entry.failureReason=old.failureReason;
+        if(gps)entry.failureTransient=old.failureTransient;
+      }
+      if(gps&&Number.isFinite(old?.unsafeFailureAt)&&(!Number.isFinite(entry.unsafeFailureAt)||old.unsafeFailureAt>entry.unsafeFailureAt))entry.unsafeFailureAt=old.unsafeFailureAt;
+    };
     keep(raw.get(k));
     for(const old of materialized.values())if(key(old.kind,old.id)===k)keep(old);
   }
@@ -168,7 +202,7 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
         const p=await current().catch(()=>null);
         if(!p)break;
         const blocked=budgetError();
-        if(blocked){for(const [k] of pending)failure(k,blocked);pending.clear();break;}
+        if(blocked){for(const [k] of pending)failure(k,blocked,transientBudgetReason(blocked));pending.clear();break;}
         const rateMode=getBudgetStatus().mode==='rate',all=[...pending.values()];
         // In rate mode ordinary stop/GPS demand always precedes a queued
         // auxiliary. Legacy daily mode retains its original FIFO behavior.
@@ -176,7 +210,7 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
         const group=all.filter(j=>j.kind===first.kind&&(!rateMode||first.admissionClass==='auxiliary'||j.admissionClass!=='auxiliary')).slice(0,first.kind===GPS?16:1);
         const active=[];
         for(const j of group){
-          if(j.expiry<=now()){pending.delete(j.key);counters.expired++;continue;}
+          if(j.expiry<=now()){if(j.kind===GPS)markFailure(j.key,'queue_expired','queue');pending.delete(j.key);counters.expired++;continue;}
           const valid=[];
           for(const context of j.contexts.values()){
             const req={kind:j.kind,routeId:context.route,...(j.kind===ETA?{stopIds:[j.id],...(context.shapeIds?{shapeIds:context.shapeIds}:{})}:{shapeIds:[j.id]})};
@@ -190,10 +224,10 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
         if(stopped)break;
         const dispatch=active.filter(j=>{
           if(j.expiry>now())return true;
-          pending.delete(j.key);counters.expired++;return false;
+          if(j.kind===GPS)markFailure(j.key,'queue_expired','queue');pending.delete(j.key);counters.expired++;return false;
         });
         if(!dispatch.length)continue;
-        const denied=budgetError();if(denied){for(const j of dispatch){failure(j.key,denied);pending.delete(j.key);}continue;}
+        const denied=budgetError();if(denied){for(const j of dispatch){failure(j.key,denied,transientBudgetReason(denied));pending.delete(j.key);}continue;}
         // A normal request may have arrived while local scope validation was
         // awaiting; let it dispatch first before freezing auxiliary evidence.
         if(rateMode&&dispatch.every(j=>j.admissionClass==='auxiliary')&&[...pending.values()].some(j=>j.admissionClass!=='auxiliary'))continue;
@@ -211,6 +245,20 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
           else{counters.positionRefreshes++;result=await fetchPositions(dispatch.map(j=>j.id),deadline);}
           if(stopped||!same(p,await current().catch(()=>null)))continue;
           const at=receipt(result,now(),maxAgeMs);
+          if(at===null&&first.kind===GPS&&result?.meta?.cache==='stale'){
+            // Legacy combined stale batches were discarded. Keep that behavior
+            // except that an exact stale shape with trusted transport provenance
+            // may retain its existing positive receipt (never re-materialize it).
+            for(const j of dispatch){
+              const sm=result.meta.shapeReceipts?.[j.id],prior=raw.get(j.key),values=result.data?.[j.id];
+              const newest=gpsNewestReceipts.get(j.key);
+              const samePositive=prior?.sourceValid===true&&newest?.at===prior.scopedAt&&newest?.digest===prior.scopedDigest&&prior.data.length>0&&sm?.present===true&&Date.parse(sm.receivedAt)===prior.scopedAt&&Array.isArray(values)&&validGpsPayload(values)&&
+                JSON.stringify(values.map(x=>({sCostado:x.sCostado,dLat:x.dLat,dLong:x.dLong})))===JSON.stringify(prior.data);
+              const transient=samePositive&&sm.cache==='stale'&&isTransientOriginKind(sm.transientFailure)?sm.transientFailure:null;
+              failure(j.key,'source_error',transient);
+            }
+            continue;
+          }
           if(at===null)throw Error('invalid_source_receipt');
           for(const j of dispatch){
             const values=j.kind===ETA?result.data:result.data?.[j.id];
@@ -229,14 +277,19 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
             const scopedAt=j.kind===GPS?(result.meta.shapeReceipts===undefined?at:
               shapeMeta?.present===true?receipt({meta:shapeMeta},now(),maxAgeMs):null):undefined;
             // Lookback no-ETA proof must retain full stop-response quality.
-            const sourceValid=j.kind===ETA?values.every(x=>x&&x.iIdParada===j.id&&typeof x.iIdLineaTrayecto==='string'&&UUID.test(x.iIdLineaTrayecto)&&
+            let sourceValid=j.kind===ETA?values.every(x=>x&&x.iIdParada===j.id&&typeof x.iIdLineaTrayecto==='string'&&UUID.test(x.iIdLineaTrayecto)&&
               typeof x.bReal==='boolean'&&typeof x.dtHora==='string'&&x.dtHora.length<=64&&Number.isFinite(Date.parse(x.dtHora))&&
               typeof x.iIdExpedicionOPR==='string'&&(!x.bReal||x.iIdExpedicionOPR.trim())&&x.iIdExpedicionOPR.length<=128):scopedAt!==null&&validGpsPayload(values);
             const realShapes=j.kind===ETA?[...new Set(data.filter(x=>x.bReal).map(x=>x.iIdLineaTrayecto))]:undefined;
-            const entry={data,at,sourceValid,realShapes,scopedAt};
+            let scopedDigest;
+            if(j.kind===GPS){
+              if(sourceValid){scopedDigest=recordGpsReceipt(j.key,data,scopedAt);if(!scopedDigest)sourceValid=false;}
+              if(!sourceValid)quarantineGps(j.key,now());
+            }
+            const entry={data,at,sourceValid,realShapes,scopedAt,scopedDigest};
             preserveFailure(j.key,entry);
             if(linkMode!=='disabled'){
-              const prior=raw.get(j.key),valid=j.kind===ETA?sourceValid===true:data.length===values.length&&data.every(v=>String(v.sCostado).trim()&&Math.abs(v.dLat)<=90&&Math.abs(v.dLong)<=180);
+              const prior=raw.get(j.key),valid=j.kind===ETA?sourceValid===true:sourceValid===true&&data.length===values.length&&data.every(v=>String(v.sCostado).trim()&&Math.abs(v.dLat)<=90&&Math.abs(v.dLong)<=180);
               const sameReceipt=prior?.at===entry.at,contradiction=sameReceipt&&JSON.stringify(prior.data)!==JSON.stringify(entry.data);
               if(contradiction){linker.invalidateSource(j.kind,j.id);raw.delete(j.key);for(const [k,v] of materialized)if(v.kind===j.kind&&v.id===j.id)materialized.delete(k);throw Error('contradictory_source_receipt');}
               const superseded=Number.isFinite(entry.failureAt)&&entry.failureAt>=entry.at;
@@ -264,7 +317,11 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
               linker.observe(p,route,plan,samples);
             }catch{linker.invalidate(route,true);}}
           }
-        }catch(error){for(const j of dispatch)failure(j.key,throttled(error?.code)?error.code:'source_error');}
+        }catch(error){
+          // Do not let a failed in-flight old generation mark a replacement.
+          if(first.kind===GPS&&!same(p,await current().catch(()=>null)))continue;
+          for(const j of dispatch)failure(j.key,throttled(error?.code)?error.code:'source_error',j.kind===GPS?transientOriginKind(error):null);
+        }
         finally{for(const j of dispatch)if(pending.get(j.key)===j)pending.delete(j.key);}
       }
     }finally{busy=false;schedule();}
@@ -304,8 +361,15 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
     const entry=active&&matching?materialized.get(contextKey(GPS,r.routeId,id)):null;
     const job=active&&matching?pending.get(key(GPS,id)):null;
     const queued=!!(job?.contexts.has(r.routeId)&&job.expiry>now());
-    let positions=[],receivedAt;
-    if(ageOk({at:entry?.scopedAt})&&entry.sourceValid===true&&!(Number.isFinite(entry.failureAt)&&entry.failureAt>=entry.scopedAt)){
+    const failed=Number.isFinite(entry?.failureAt)&&entry.failureAt>=entry.scopedAt;
+    const newest=gpsNewestReceipts.get(key(GPS,id));
+    const unsafe=gpsProofBlocked||!newest||newest.at!==entry?.scopedAt||newest.digest!==entry?.scopedDigest||Number.isFinite(entry?.unsafeFailureAt)&&entry.unsafeFailureAt>=entry.scopedAt||Number.isFinite(gpsUnsafeReceipts.get(key(GPS,id)))&&gpsUnsafeReceipts.get(key(GPS,id))>=entry?.scopedAt;
+    // Retention is only for a proven positive read, never a previous empty
+    // result, or an unsafe failure superseded merely by a later transient.
+    const globalBlock=budgetError(),safeBudget=!globalBlock||!!transientBudgetReason(globalBlock);
+    const retain=failed&&!unsafe&&safeBudget&&entry.rows.length>0&&isTransientOriginKind(entry.failureTransient);
+    let positions=[],receivedAt,retainedReason;
+    if(ageOk({at:entry?.scopedAt})&&entry.sourceValid===true&&!unsafe&&(!queued||safeBudget)&&(!failed||retain)){
       // Check the existing global vehicle conflict rule before narrowing to the
       // exact context. Never materialize another context or select one of two
       // conflicting observations. A true empty receipt stays distinguishable.
@@ -314,12 +378,13 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
       if(exact.length===entry.rows.length){
         receivedAt=new Date(entry.scopedAt).toISOString();
         positions=exact.map(x=>({...x,receivedAt,ageSeconds:Math.floor((now()-entry.scopedAt)/1000)}));
+        if(positions.length&&(retain||queued))retainedReason=retain?entry.failureTransient:'pending';
       }
     }
-    const available=receivedAt!==undefined;
-    return {status:queued?'pending':available?'fresh':'unavailable',coverage:{sourceCoverage:'unknown',partial:!available,
-      requestedShapeIds:[id],availableShapeIds:available?[id]:[],pendingShapeIds:queued?[id]:[],unavailableShapeIds:!queued&&!available?[id]:[]},
-      positions,...(available?{receivedAt}:{})};
+    const available=receivedAt!==undefined,retained=retainedReason!==undefined;
+    return {status:queued?'pending':available&&!retained?'fresh':'unavailable',coverage:{sourceCoverage:'unknown',partial:!available||retained,
+      requestedShapeIds:[id],availableShapeIds:available?[id]:[],pendingShapeIds:queued?[id]:[],unavailableShapeIds:!queued&&!available?[id]:[],
+      ...(retained?{retained:true,retainedReason}:{})},positions,...(available?{receivedAt}:{})};
   }
   async function cacheInterest(r){
     let p,plan;
@@ -361,12 +426,12 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
       const k=key(r.kind,id),entry=raw.get(k);
       if(ageOk(entry)){availableIds.push(id);rows.push(...materialize(r.kind,r.routeId,id,plan,entry));}
       if(entry&&ageOk(entry)&&now()-entry.at<ttlMs)continue;
-      if(blocked||auxBlocked){unavailableIds.push(id);continue;}
+      if(blocked||auxBlocked){if(r.kind===GPS&&blocked)markFailure(k,blocked,transientBudgetReason(blocked));unavailableIds.push(id);continue;}
       const job=pending.get(k);
       const pendingContexts=[...pending.values()].reduce((n,j)=>n+j.contexts.size,0);
-      if(job){if(job.contexts.has(r.routeId)||job.contexts.size<128&&pendingContexts<maxContexts){const priorContext=job.contexts.get(r.routeId),normal=r.admissionClass!=='auxiliary';const linkShapeIds=normal?(priorContext?.normalInterest?(priorContext.linkShapeIds===null||!r.shapeIds?null:[...new Set([...priorContext.linkShapeIds,...r.shapeIds])]):r.shapeIds??null):priorContext?.linkShapeIds;job.contexts.set(r.routeId,{route:r.routeId,plan,shapeIds:r.shapeIds,normalInterest:normal||priorContext?.normalInterest===true,linkShapeIds});if(r.admissionClass!=='auxiliary')job.admissionClass=undefined;pendingIds.push(id);counters.coalesced++;}else{unavailableIds.push(id);queueFull=true;}continue;}
+      if(job){if(job.contexts.has(r.routeId)||job.contexts.size<128&&pendingContexts<maxContexts){const priorContext=job.contexts.get(r.routeId),normal=r.admissionClass!=='auxiliary';const linkShapeIds=normal?(priorContext?.normalInterest?(priorContext.linkShapeIds===null||!r.shapeIds?null:[...new Set([...priorContext.linkShapeIds,...r.shapeIds])]):r.shapeIds??null):priorContext?.linkShapeIds;job.contexts.set(r.routeId,{route:r.routeId,plan,shapeIds:r.shapeIds,normalInterest:normal||priorContext?.normalInterest===true,linkShapeIds});if(r.admissionClass!=='auxiliary')job.admissionClass=undefined;pendingIds.push(id);counters.coalesced++;}else{if(r.kind===GPS)markFailure(k,'interest_queue_full','queue');unavailableIds.push(id);queueFull=true;}continue;}
       if(attempts.has(k)){unavailableIds.push(id);continue;}
-      if(pending.size>=maxQueue||pendingContexts>=maxContexts||!guard(k,now()+Math.max(ttlMs,queueExpiryMs))){unavailableIds.push(id);queueFull=true;continue;}
+      if(pending.size>=maxQueue||pendingContexts>=maxContexts||!guard(k,now()+Math.max(ttlMs,queueExpiryMs))){if(r.kind===GPS)markFailure(k,'interest_queue_full','queue');unavailableIds.push(id);queueFull=true;continue;}
       pending.set(k,{key:k,kind:r.kind,id,expiry:now()+queueExpiryMs,admissionClass:r.admissionClass,contexts:new Map([[r.routeId,{route:r.routeId,plan,shapeIds:r.kind===ETA?r.shapeIds:undefined,normalInterest:r.admissionClass!=='auxiliary',linkShapeIds:r.admissionClass!=='auxiliary'?r.shapeIds??null:undefined}]])});pendingIds.push(id);counters.queued++;
     }
     counters.interests++;schedule();
@@ -377,7 +442,16 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
     const body={version:1,kind:r.kind,routeId:r.routeId,status,generationId:p.generationId,staticSha256:p.staticSha256,coverage,
       ...(r.kind===ETA?{predictions:rows}:{positions:uniquePositions([...materialized.values()].filter(x=>x.kind===GPS&&ageOk(x)).flatMap(x=>x.rows)).filter(x=>x.routeId===r.routeId&&requested.includes(x.shapeId)&&active.has(x.shapeId)).map(x=>({...x,ageSeconds:Math.floor((now()-Date.parse(x.receivedAt))/1000)}))})};
     if(r.kind===ETA&&r.shapeIds){const scoped=scopedObservations(r,p,plan);body.predictions=scoped.predictions;body.observations=scoped.observations;}
-    if(r.kind===GPS&&r.shapeIds?.length===1&&r.staticSha256){const scoped=scopedPositions(r,p,plan);if(scoped.receivedAt&&body.positions.every(x=>x.receivedAt===scoped.receivedAt))body.receivedAt=scoped.receivedAt;}
+    if(r.kind===GPS&&r.shapeIds?.length===1&&r.staticSha256){
+      const scoped=scopedPositions(r,p,plan);
+      if(scoped.coverage.retained){
+        // Exact normal consumers understand the additive retained marker; the
+        // route-wide/legacy GPS response and physical admission are unchanged.
+        Object.assign(body,scoped);return {status:scoped.status==='pending'?202:200,body};
+      }
+      if(scoped.receivedAt&&body.positions.length===scoped.positions.length&&body.positions.every(x=>scoped.positions.some(y=>
+        x.routeId===y.routeId&&x.shapeId===y.shapeId&&x.vehicleId===y.vehicleId&&x.latitude===y.latitude&&x.longitude===y.longitude&&x.receivedAt===y.receivedAt)))body.receivedAt=scoped.receivedAt;
+    }
     if(auxBlocked&&!availableIds.length&&!pendingIds.length&&active.size)return {status:429,body:{...body,error:auxBlocked,...throttleMetadata(auxBlocked)}};
     if(queueFull&&!availableIds.length&&!pendingIds.length)return {status:429,body:{...body,error:'interest_queue_full'}};
     if(blocked&&!availableIds.length&&!pendingIds.length&&active.size)return {status:throttled(blocked)?429:503,body:{...body,error:blocked,...throttleMetadata(blocked)}};

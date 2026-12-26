@@ -131,6 +131,21 @@ valid singleton exact-SHA demands may additionally include the same trustworthy
 `receivedAt` field. Consumers must not treat a legacy empty position list alone
 as proof of a successful scoped observation.
 
+A positive exact-scope position can remain available during an outstanding
+refresh or a positively classified temporary transport/rate/queue failure, only
+up to its **original** 90-second receipt lifetime. This is not a new successful
+read: `status` is `pending` or `unavailable`, `coverage.retained:true`,
+`coverage.retainedReason` identifies the bounded reason (`pending`, `network`,
+`http`, `budget`, or `queue`), and the unchanged original `receivedAt` and
+positions are returned. The exact normal singleton request can expose this same
+marker; route-wide legacy responses retain their original semantics. No refresh
+or retry is added. A successful current response with an explicitly present
+empty shape clears prior positions. An omitted shape, malformed/conflicting
+payload, access denial, unknown failure, contradictory repeated receipt,
+static-generation mismatch or expired receipt never provides retained proof;
+a subsequent transient cannot resurrect such invalidated evidence. Retained
+positions do not create or renew linked trip evidence.
+
 An optional private caller may explicitly mark an ordinary, exact-SHA,
 single-variant and single-stop demand `admissionClass:"auxiliary"`. This is not a
 new endpoint or budget bypass. In legacy daily mode, the physical ledger permits **at most 50** such
