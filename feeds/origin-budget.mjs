@@ -90,6 +90,21 @@ function retryDelay(value, now) {
  const date=Date.parse(value || '');
  return Number.isFinite(date) && date>now ? date-now : 1800000;
 }
+// Operator action after reviewing a 401/403. Requires the stopped service's lock
+// and keeps every spent request, cooldown and rate token.
+export async function unblockOrigin(directory) {
+ const file=path.resolve(directory,'.origin-ledger.json');
+ if(!fs.existsSync(file)) throw fault('origin_ledger_missing');
+ const lock=await acquire(file+'.lock');
+ try {
+  let ledger;try{ledger=JSON.parse(fs.readFileSync(file,'utf8'));}catch{}
+  if(ledger?.version!==1 || typeof ledger.blocked!=='boolean') throw fault('origin_ledger_invalid');
+  const marker=path.resolve(directory,'.origin-blocked.json'), changed=ledger.blocked||fs.existsSync(marker);
+  if(ledger.blocked) atomic(file,{...ledger,blocked:false});
+  fs.rmSync(marker,{force:true}); // The scheduler's own pause for the same rejection.
+  return changed;
+ } finally {lock.stdin.end();}
+}
 export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR || './data/lines',
  now=Date.now, sleep=ms=>new Promise(r=>setTimeout(r,ms))}={}) {
  const cfg=config(env), file=path.resolve(directory,'.origin-ledger.json');
@@ -255,6 +270,9 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
     if(response.status===401 || response.status===403) ledger.blocked=true;
     else if(response.status===429) {cooldown('rate_limit',now()+retryDelay(response.headers?.get?.('retry-after'),now()));}
     else if(response.ok) ledger.failures=0;
+    // Other 4xx answers (except a timeout) describe one request; the origin is
+    // reachable, so they neither open the shared circuit nor close it.
+    else if(response.status>=400 && response.status<500 && response.status!==408) {}
     else {ledger.failures++;if(ledger.failures>=cfg.failures)
      {cooldown('transport',now()+cfg.backoff);}}
     save();
