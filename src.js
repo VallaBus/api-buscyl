@@ -99,7 +99,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
  // request does not spend budget. Never use it for batches shared by several IDs.
  async function cached(key, kind, load, {rememberMissing=false}={}) {
   const absent=missing.get(key);if(absent){if(now()<absent.until)throw absent.error;missing.delete(key);}
-  const t=now(), old=entries.get(key); if(old && t-old.at<ttl[kind]) return {data:old.data,meta:{source:'origin',receivedAt:new Date(old.at).toISOString(),cache:'fresh'}};
+  const t=now(), old=entries.get(key); if(old && t-old.at<ttl[kind]) {entries.delete(key);entries.set(key,old);/* keep recently used entries longest */ return {data:old.data,meta:{source:'origin',receivedAt:new Date(old.at).toISOString(),cache:'fresh'}};}
   if(!inflight.has(key)) {
    const pending=(async()=>{try {const data=await load(); const at=now(); entries.delete(key); entries.set(key,{data,at}); while(entries.size>maxEntries) entries.delete(entries.keys().next().value); return {data,meta:{source:'origin',receivedAt:new Date(at).toISOString(),cache:'refreshed'}};} catch(err) {if(rememberMissing&&err.status===404&&negativeTtlMs>0){missing.set(key,{error:err,until:now()+negativeTtlMs});while(missing.size>maxEntries)missing.delete(missing.keys().next().value);}const prev=entries.get(key); if(!err.status && prev && now()-prev.at<=ttl[kind]+staleMs){const meta={source:'origin',receivedAt:new Date(prev.at).toISOString(),cache:'stale',warning:'origin_unavailable'};const transient=transientOriginKind(err);if(transient)Object.defineProperty(meta,'transientFailure',{value:transient});return {data:prev.data,meta};} throw err;}})();
    inflight.set(key,pending); pending.finally(()=>inflight.delete(key)).catch(()=>{});
