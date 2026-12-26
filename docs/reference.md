@@ -95,6 +95,10 @@ npm test
 npm start
 ```
 
+`npm run lint` revisa el JavaScript con ESLint y `npm run lint:python`, el Python con [Ruff](https://docs.astral.sh/ruff/), que se instala aparte. Solo buscan errores reales, no estilo; en `src.js` limitan además las líneas a 120 caracteres. Son herramientas de desarrollo: la imagen de Docker no las incluye.
+
+Al publicar una versión, actualice `version` en `package.json` y etiquete ese commit (`git tag -a v1.0.9 -m 1.0.9`), para poder volver a una versión concreta.
+
 Las pruebas usan datos sintéticos, un servidor local y transporte simulado; no necesitan acceder al origen. Los archivos de datos publicados, capturas, resultados de pruebas de campo y archivos de configuración real quedan fuera del repositorio. Dirija las pruebas a un origen simulado.
 
 ## Licencia

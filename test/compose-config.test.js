@@ -13,3 +13,10 @@ test('Compose passes every setting of the service and of .env.example to the con
  const missing=[...new Set(used)].filter(name=>!['HOST','PORT'].includes(name)&&!passed.has(name));
  assert.deepEqual(missing,[]);
 });
+
+test('the configuration index documents every setting',()=>{
+ const documented=new Set([...read('docs/configuration.md').matchAll(/`([A-Z][A-Z0-9_]+)`/g)].map(m=>m[1]));
+ const names=[...read('compose.yaml').matchAll(/\$\{([A-Z][A-Z0-9_]+)/g),...read('src.js').matchAll(/numeric\('([A-Z0-9_]+)'/g),
+  ...read('src.js').matchAll(/process\.env\.([A-Z0-9_]+)/g),...read('.env.example').matchAll(/^#? ?([A-Z][A-Z0-9_]+)=/gm)].map(m=>m[1]);
+ assert.deepEqual([...new Set(names)].filter(name=>!documented.has(name)),[]);
+});

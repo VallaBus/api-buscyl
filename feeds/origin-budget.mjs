@@ -272,7 +272,7 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
     else if(response.ok) ledger.failures=0;
     // Other 4xx answers (except a timeout) describe one request; the origin is
     // reachable, so they neither open the shared circuit nor close it.
-    else if(response.status>=400 && response.status<500 && response.status!==408) {}
+    else if(response.status>=400 && response.status<500 && response.status!==408) { /* no change */ }
     else {ledger.failures++;if(ledger.failures>=cfg.failures)
      {cooldown('transport',now()+cfg.backoff);}}
     save();

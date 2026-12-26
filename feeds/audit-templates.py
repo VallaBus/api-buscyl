@@ -3,10 +3,8 @@
 import argparse
 from collections import Counter
 import datetime as dt
-import hashlib
 import json
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from template_patterns import ZONE, instant, micros, digest
 
@@ -94,7 +92,6 @@ def audit(files):
                     group['reasons'].add('invalid_record')
     disabled = [g for g in groups.values() if g['reasons']]
     enabled = [g for g in groups.values() if not g['reasons']]
-    disabled_trips = sum(g['count'] for g in disabled)
     enabled_trips = sum(g['count'] for g in enabled)
     enabled_keys = {k for k, g in groups.items() if not g['reasons']}
     enabled_group_days = sum(key in enabled_keys for key, _ in group_days)

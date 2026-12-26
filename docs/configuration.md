@@ -20,6 +20,9 @@ Todas las variables de entorno, con su valor por defecto. Para empezar solo hace
 | `HOST` | `0.0.0.0` | Dirección de escucha del proceso (solo sin Compose) |
 | `ORIGIN_URL` | Origen público | URL base del origen compatible |
 | `OUTBOUND_PROXY_URL` | Vacío | Proxy SOCKS5 autorizado hacia el origen |
+| `CORS_ALLOW_ORIGIN` | Vacío | Sitios que pueden llamar a la API desde un navegador, separados por comas |
+| `CLIENT_MISS_LIMIT_PER_MINUTE` | `0` (sin límite) | Consultas sin caché que puede hacer cada cliente por minuto |
+| `CLIENT_ADDRESS_HEADER` | Vacío | Cabecera en la que el proxy inverso indica la dirección del cliente |
 | `ORIGIN_TIMEOUT_MS` | `10000` | Espera máxima de cada consulta al origen |
 
 ## Presupuesto de consultas al origen
@@ -49,6 +52,7 @@ Detalle en [presupuesto del origen](static-efficiency.md#presupuesto-del-origen)
 | `SCHEDULE_TTL_MS` | `300000` | Vigencia de horarios |
 | `REALTIME_TTL_MS` | `15000` | Vigencia de estimaciones y posiciones |
 | `STALE_MAX_MS` | `60000` | Tiempo adicional en que se sirve una respuesta anterior si el origen falla |
+| `NEGATIVE_TTL_MS` | `30000` | Tiempo que se recuerda un 404 del origen |
 | `CACHE_MAX_ENTRIES` | `500` | Número máximo de respuestas en caché |
 | `VEHICLE_RETENTION_MS` | `90000` | Tiempo que se conserva un vehículo en `/v1/positions` |
 

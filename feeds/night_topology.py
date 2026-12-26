@@ -28,13 +28,13 @@ def usable(at,now,floor=0):return cp.fresh(at,now,TTL,True) and (floor==0 or at>
 
 def event_key(event):return cp.digest([event['date'],event['route'],event['kind'],event.get('tripId')])
 def state(directory,now):
-    p=Path(directory)/'.night-invalidation.json';day=cp.day_key(now);empty={'version':2,'events':{}}
+    p=Path(directory)/'.night-invalidation.json';empty={'version':2,'events':{}}
     if not p.exists():return empty
     s=work.read_envelope(p);events=s.get('events')
     if s.get('version')!=2 or not isinstance(events,dict) or len(events)>MAX_EVENTS:raise ValueError('invalid night topology event state')
     retained={}
     for k,e in events.items():
-        date=dt.date.fromisoformat(e['date']);at=e['at']
+        dt.date.fromisoformat(e['date']);at=e['at']  # Raises on an invalid date.
         if (k!=event_key(e) or e['kind'] not in ('arrival','list') or not isinstance(e.get('lineId'),str) or not e['lineId'] or not isinstance(e['route'],str) or not e['route'] or not isinstance(e['signature'],str) or len(e['signature'])!=64 or type(at) not in (int,float) or not math.isfinite(at) or not 0<=at<=now or e['kind']=='arrival' and (not isinstance(e.get('tripId'),str) or not e['tripId'])):raise ValueError('invalid night topology event')
         # Even an expired service date may signal a topology change affecting
         # future dates. Retire only after a fully verified selected cohort.
