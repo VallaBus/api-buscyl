@@ -108,6 +108,29 @@ Scoped ordinary demands also include those observations. Consumers must not
 interpret generic `availableStopIds` as proof of fetched-no-ETA. A generation
 change or a cold/restarted in-memory cache cannot fabricate empty-source proof.
 
+### Exact-scope cached vehicle positions
+
+`kind:"vehicle-positions"` supports `cacheOnly:true` with exact
+`staticSha256` and exactly one `shapeIds` entry known to the requested route.
+This is a materialized read, never an interest admission, queue operation,
+refresh, source call or demand counter change; the ordinary HTTP authorization
+and request-rate controls still apply. The response is HTTP 200 after valid
+scope verification and includes `cacheOnly:true`, `status` (`fresh`, `pending`
+or `unavailable`), exact shape coverage and `positions`. Rows retain their
+original `receivedAt` and increasing `ageSeconds`, at most 90 seconds old.
+A successfully materialized exact receipt (including a genuine empty response)
+includes a top-level `receivedAt` from that exact shape, not the oldest receipt
+of a mixed cache/batch. An omitted shape key is not a successful empty payload.
+A malformed, conflicting, expired, failed or inactive observation cannot claim
+a fresh empty receipt. An exact pending job
+reports `pending`, retaining a still-valid previous receipt if present; a read
+never starts or retries the job. No cross-route rematerialization, trip IDs or
+inferred measured vehicle timestamps. Wrong static SHA yields 409; a bad
+route/shape scope is rejected. Ordinary GPS response semantics remain unchanged;
+valid singleton exact-SHA demands may additionally include the same trustworthy
+`receivedAt` field. Consumers must not treat a legacy empty position list alone
+as proof of a successful scoped observation.
+
 An optional private caller may explicitly mark an ordinary, exact-SHA,
 single-variant and single-stop demand `admissionClass:"auxiliary"`. This is not a
 new endpoint or budget bypass. In legacy daily mode, the physical ledger permits **at most 50** such

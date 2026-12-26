@@ -25,8 +25,9 @@ function requestValid(r){
     if(r.admissionClass==='auxiliary'&&(r.cacheOnly||r.stopIds.length!==1))return false;
     return true;
   }
-  const allowed=['version','kind','routeId','staticSha256','shapeIds'];
-  return !Object.keys(r).some(k=>!allowed.includes(k))&&r.kind===GPS&&(r.shapeIds===undefined||validIds(r.shapeIds));
+  const allowed=['version','kind','routeId','staticSha256','shapeIds','cacheOnly'];
+  return !Object.keys(r).some(k=>!allowed.includes(k))&&r.kind===GPS&&(r.shapeIds===undefined||validIds(r.shapeIds))&&
+    (r.cacheOnly===undefined||r.cacheOnly===true&&HEX.test(r.staticSha256||'')&&r.shapeIds?.length===1);
 }
 function tokenMatches(provided,token){
   if(!token)return true; // Deploy behind private ingress if no token configured.
@@ -51,6 +52,20 @@ function uniquePositions(rows) {
     }else found.set(row.vehicleId,row);
   }
   return [...found].filter(([id])=>!conflict.has(id)).map(([,row])=>row);
+}
+// A successful empty GPS observation is distinct from a malformed or conflicting
+// payload. Ordinary GPS serving is unchanged; exact cache-only readers use this
+// quality bit to avoid treating filtered invalid data as proof of absence.
+function validGpsPayload(values){
+  const ids=new Map();
+  for(const x of values){
+    if(!x||!x.sCostado||!['string','number'].includes(typeof x.sCostado)||typeof x.sCostado==='number'&&!Number.isFinite(x.sCostado)||!String(x.sCostado).trim()||String(x.sCostado).length>128||
+      !Number.isFinite(x.dLat)||!Number.isFinite(x.dLong)||Math.abs(x.dLat)>90||Math.abs(x.dLong)>180)return false;
+    const id=String(x.sCostado),old=ids.get(id);
+    if(old&&(old.dLat!==x.dLat||old.dLong!==x.dLong))return false;
+    ids.set(id,x);
+  }
+  return true;
 }
 export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fetchPositions,
   getBudgetStatus=()=>({}),now=Date.now,token='',vpEnabled=true,predictionsEnabled=true,
@@ -113,7 +128,7 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
   }
   function materialize(kind,route,id,plan,entry){
     const rows=rowsFor(kind,route,id,plan,entry);
-    boundedSet(materialized,contextKey(kind,route,id),{kind,route,id,at:entry.at,rows,sourceValid:entry.sourceValid,realShapes:entry.realShapes,failureAt:entry.failureAt,failureReason:entry.failureReason},maxContexts);
+    boundedSet(materialized,contextKey(kind,route,id),{kind,route,id,at:entry.at,rows,sourceValid:entry.sourceValid,realShapes:entry.realShapes,scopedAt:entry.scopedAt,failureAt:entry.failureAt,failureReason:entry.failureReason},maxContexts);
     return rows;
   }
   function schedule(){
@@ -206,12 +221,19 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
               .map(x=>({iIdParada:x.iIdParada,iIdLineaTrayecto:x.iIdLineaTrayecto,iIdExpedicionOPR:x.iIdExpedicionOPR,dtHora:x.dtHora,bReal:x.bReal===true,...(linkMode!=='disabled'&&Number.isFinite(x.iMetros)?{iMetros:x.iMetros}:{}),...(linkMode!=='disabled'&&Number.isFinite(x.iMinutos)?{iMinutos:x.iMinutos}:{})}))
               :values.filter(x=>x&&['string','number'].includes(typeof x.sCostado)&&String(x.sCostado).length<=128&&Number.isFinite(x.dLat)&&Number.isFinite(x.dLong))
               .map(x=>({sCostado:x.sCostado,dLat:x.dLat,dLong:x.dLong}));
+            // Carry exact per-shape presence and receivedAt from the private
+            // transport metadata. Direct injected mocks can use the existing
+            // exact shape payload + receipt; live positionsFor always supplies
+            // this metadata, including negative presence evidence.
+            const shapeMeta=j.kind===GPS?result.meta.shapeReceipts?.[j.id]:null;
+            const scopedAt=j.kind===GPS?(result.meta.shapeReceipts===undefined?at:
+              shapeMeta?.present===true?receipt({meta:shapeMeta},now(),maxAgeMs):null):undefined;
             // Lookback no-ETA proof must retain full stop-response quality.
             const sourceValid=j.kind===ETA?values.every(x=>x&&x.iIdParada===j.id&&typeof x.iIdLineaTrayecto==='string'&&UUID.test(x.iIdLineaTrayecto)&&
               typeof x.bReal==='boolean'&&typeof x.dtHora==='string'&&x.dtHora.length<=64&&Number.isFinite(Date.parse(x.dtHora))&&
-              typeof x.iIdExpedicionOPR==='string'&&(!x.bReal||x.iIdExpedicionOPR.trim())&&x.iIdExpedicionOPR.length<=128):undefined;
+              typeof x.iIdExpedicionOPR==='string'&&(!x.bReal||x.iIdExpedicionOPR.trim())&&x.iIdExpedicionOPR.length<=128):scopedAt!==null&&validGpsPayload(values);
             const realShapes=j.kind===ETA?[...new Set(data.filter(x=>x.bReal).map(x=>x.iIdLineaTrayecto))]:undefined;
-            const entry={data,at,sourceValid,realShapes};
+            const entry={data,at,sourceValid,realShapes,scopedAt};
             preserveFailure(j.key,entry);
             if(linkMode!=='disabled'){
               const prior=raw.get(j.key),valid=j.kind===ETA?sourceValid===true:data.length===values.length&&data.every(v=>String(v.sCostado).trim()&&Math.abs(v.dLat)<=90&&Math.abs(v.dLong)<=180);
@@ -277,6 +299,28 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
     }
     return {observations,predictions};
   }
+  function scopedPositions(r,p,plan){
+    const id=r.shapeIds[0],active=plan.active.includes(id),matching=same(generation,p);
+    const entry=active&&matching?materialized.get(contextKey(GPS,r.routeId,id)):null;
+    const job=active&&matching?pending.get(key(GPS,id)):null;
+    const queued=!!(job?.contexts.has(r.routeId)&&job.expiry>now());
+    let positions=[],receivedAt;
+    if(ageOk({at:entry?.scopedAt})&&entry.sourceValid===true&&!(Number.isFinite(entry.failureAt)&&entry.failureAt>=entry.scopedAt)){
+      // Check the existing global vehicle conflict rule before narrowing to the
+      // exact context. Never materialize another context or select one of two
+      // conflicting observations. A true empty receipt stays distinguishable.
+      const unique=uniquePositions([...materialized.values()].filter(x=>x.kind===GPS&&(ageOk(x)||ageOk({at:x.scopedAt}))).flatMap(x=>x.rows));
+      const exact=unique.filter(x=>x.routeId===r.routeId&&x.shapeId===id);
+      if(exact.length===entry.rows.length){
+        receivedAt=new Date(entry.scopedAt).toISOString();
+        positions=exact.map(x=>({...x,receivedAt,ageSeconds:Math.floor((now()-entry.scopedAt)/1000)}));
+      }
+    }
+    const available=receivedAt!==undefined;
+    return {status:queued?'pending':available?'fresh':'unavailable',coverage:{sourceCoverage:'unknown',partial:!available,
+      requestedShapeIds:[id],availableShapeIds:available?[id]:[],pendingShapeIds:queued?[id]:[],unavailableShapeIds:!queued&&!available?[id]:[]},
+      positions,...(available?{receivedAt}:{})};
+  }
   async function cacheInterest(r){
     let p,plan;
     try{
@@ -285,7 +329,9 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
       plan=await planFor(p,r);if(!plan)return err(404,'unknown_route');
       if(!same(p,await getPublishedInputs()))return err(409,'static_generation_mismatch');
     }catch{return err(503,'aggregate_unavailable');}
-    if(r.stopIds.some(id=>!plan.known.includes(id)))return err(400,'unknown_route_stop_or_shape');
+    const requested=r.kind===ETA?r.stopIds:r.shapeIds;
+    if(requested.some(id=>!plan.known.includes(id)))return err(400,'unknown_route_stop_or_shape');
+    if(r.kind===GPS)return {status:200,body:{version:1,kind:GPS,routeId:r.routeId,staticSha256:p.staticSha256,generationId:p.generationId,cacheOnly:true,...scopedPositions(r,p,plan)}};
     const {observations,predictions}=scopedObservations(r,p,plan);
     const availableStopIds=observations.filter(o=>['fresh','fetched_no_eta'].includes(o.status)).map(o=>o.stopId);
     const pendingStopIds=observations.filter(o=>o.status==='pending').map(o=>o.stopId);
@@ -331,6 +377,7 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
     const body={version:1,kind:r.kind,routeId:r.routeId,status,generationId:p.generationId,staticSha256:p.staticSha256,coverage,
       ...(r.kind===ETA?{predictions:rows}:{positions:uniquePositions([...materialized.values()].filter(x=>x.kind===GPS&&ageOk(x)).flatMap(x=>x.rows)).filter(x=>x.routeId===r.routeId&&requested.includes(x.shapeId)&&active.has(x.shapeId)).map(x=>({...x,ageSeconds:Math.floor((now()-Date.parse(x.receivedAt))/1000)}))})};
     if(r.kind===ETA&&r.shapeIds){const scoped=scopedObservations(r,p,plan);body.predictions=scoped.predictions;body.observations=scoped.observations;}
+    if(r.kind===GPS&&r.shapeIds?.length===1&&r.staticSha256){const scoped=scopedPositions(r,p,plan);if(scoped.receivedAt&&body.positions.every(x=>x.receivedAt===scoped.receivedAt))body.receivedAt=scoped.receivedAt;}
     if(auxBlocked&&!availableIds.length&&!pendingIds.length&&active.size)return {status:429,body:{...body,error:auxBlocked,...throttleMetadata(auxBlocked)}};
     if(queueFull&&!availableIds.length&&!pendingIds.length)return {status:429,body:{...body,error:'interest_queue_full'}};
     if(blocked&&!availableIds.length&&!pendingIds.length&&active.size)return {status:throttled(blocked)?429:503,body:{...body,error:blocked,...throttleMetadata(blocked)}};

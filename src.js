@@ -97,14 +97,20 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    const data = await batch;
    if (!data || typeof data !== 'object' || Array.isArray(data) ||
        (data[id] !== undefined && !Array.isArray(data[id]))) throw Error('Invalid origin response');
-   return data[id] || [];
+   // Retain internal presence evidence: legacy callers still receive [] for
+   // omitted shape keys, but a scoped cache read must not claim verified empty.
+   return {rows:data[id] || [],present:Object.hasOwn(data,id)&&Array.isArray(data[id])};
   })));
-  const data = Object.fromEntries(ids.map((id, i) => [id, results[i].data]));
+  const data = Object.fromEntries(ids.map((id, i) => [id, results[i].data.rows]));
   const receivedAt = results.map(r => r.meta.receivedAt).sort()[0];
   const stale = results.some(r => r.meta.cache === 'stale');
-  return { data, meta: {source:'origin', receivedAt, cache:stale ? 'stale' :
+  const meta={source:'origin', receivedAt, cache:stale ? 'stale' :
    results.some(r => r.meta.cache === 'refreshed') ? 'refreshed' : 'fresh',
-   ...(stale ? {warning:'origin_unavailable'} : {})} };
+   ...(stale ? {warning:'origin_unavailable'} : {})};
+  // Non-enumerable internal metadata keeps all legacy/public JSON shapes and
+  // the existing conservative aggregate timestamp byte-compatible.
+  Object.defineProperty(meta,'shapeReceipts',{value:Object.fromEntries(ids.map((id,i)=>[id,{present:results[i].data.present,receivedAt:results[i].meta.receivedAt,cache:results[i].meta.cache}]))});
+  return {data,meta};
  }
  async function upstream(path, params, body,deadline,admissionClass) {
   const url=new URL(path,baseUrl.endsWith('/')?baseUrl:baseUrl+'/'); for(const [k,v] of Object.entries(params))url.searchParams.set(k,v);

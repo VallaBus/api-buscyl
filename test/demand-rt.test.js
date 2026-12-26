@@ -198,3 +198,54 @@ test('rate mode prioritizes normal demand over queued auxiliary and exposes temp
   r=await f.c.interest(scoped({stopIds:[U],admissionClass:'auxiliary'}));assert.equal(r.status,429);assert.equal(r.body.error,'origin_auxiliary_priority');assert.equal(dispatched.length,2);
  }finally{f.c.stop();}
 });
+
+const cachedGps=(route=A,shape=VA,extras={})=>({...gps(route,[shape]),cacheOnly:true,...extras});
+test('scoped GPS cache-only is pure, exact and current generation only; no queues or physical reads',async()=>{
+ const f=fixture();try{
+  const before=f.c.status();let r=await f.c.interest(cachedGps());assert.equal(r.status,200);assert.equal(r.body.cacheOnly,true);assert.equal(r.body.status,'unavailable');assert.deepEqual(r.body.positions,[]);assert.deepEqual(r.body.coverage.unavailableShapeIds,[VA]);assert.deepEqual(f.c.status(),before);
+  for(const extras of [{staticSha256:undefined},{shapeIds:undefined},{shapeIds:[VA,VB]},{shapeIds:[VA,VA]},{cacheOnly:false},{admissionClass:'auxiliary'}])assert.equal((await f.c.interest(cachedGps(A,VA,extras))).status,400);
+  assert.equal((await f.c.interest(cachedGps(A,VB))).status,400);assert.equal((await f.c.interest(cachedGps(B,VA))).status,400);assert.equal((await f.c.interest(cachedGps(id(999),VA))).status,404);assert.equal((await f.c.interest(cachedGps(A,VA,{staticSha256:'b'.repeat(64)}))).status,409);
+  assert.deepEqual(f.c.status(),before);assert.deepEqual(f.counts(),{stops:0,gps:0});
+  const normal=await f.c.interest(gps(A,[VA]));assert.equal(normal.status,202);const pending=f.c.status();
+  await Promise.all(Array.from({length:100},async()=>{const q=await f.c.interest(cachedGps());assert.equal(q.body.status,'pending');assert.deepEqual(q.body.coverage.pendingShapeIds,[VA]);}));assert.deepEqual(f.c.status(),pending);assert.equal(f.counts().gps,0);
+  assert.equal((await f.c.interest(cachedGps(B,VB))).body.status,'unavailable');await f.c.drain();const materialized=f.c.status();
+  r=await f.c.interest(cachedGps());assert.equal(r.status,200);assert.equal(r.body.status,'fresh');assert.equal(r.body.receivedAt,iso(clock));assert.deepEqual(r.body.coverage.availableShapeIds,[VA]);assert.deepEqual(r.body.positions,[{routeId:A,shapeId:VA,vehicleId:'vehicle-'+VA,latitude:41,longitude:-4,receivedAt:iso(clock),ageSeconds:0}]);assert.deepEqual(f.c.status(),materialized);
+  f.advance(89000);r=await f.c.interest(cachedGps());assert.equal(r.body.positions[0].ageSeconds,89);assert.equal(r.body.receivedAt,iso(clock));assert.deepEqual(f.c.status(),materialized);f.advance(2000);r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.equal(r.body.receivedAt,undefined);assert.deepEqual(r.body.positions,[]);assert.deepEqual(f.c.status(),materialized);
+  f.change();r=await f.c.interest(cachedGps(A,VA,{staticSha256:'b'.repeat(64)}));assert.equal(r.body.status,'unavailable');assert.deepEqual(f.c.status(),materialized);assert.deepEqual(f.counts(),{stops:0,gps:1});
+ }finally{f.c.stop();}
+});
+test('scoped GPS genuine empty receipt has original receivedAt; malformed and conflicting responses do not prove absence; ordinary semantics preserved',async()=>{
+ let t=clock,payload=[],calls=0;
+ const f=fixture({now:()=>t,fetchPositions:async variants=>{calls++;return{data:Object.fromEntries(variants.map(v=>[v,payload])),meta:{cache:'refreshed',receivedAt:iso(t)}};}});
+ try{
+  await f.c.interest(gps(A,[VA]));await f.c.drain();let r=await f.c.interest(cachedGps());assert.equal(r.body.status,'fresh');assert.equal(r.body.receivedAt,iso(t));assert.deepEqual(r.body.positions,[]);assert.deepEqual(r.body.coverage.availableShapeIds,[VA]);
+  const n=await f.c.interest(gps(A,[VA]));assert.equal(n.body.status,'fresh');assert.equal(n.body.receivedAt,iso(t));const legacy=await f.c.interest(gps(A));assert.equal(legacy.body.status,'fresh');assert.equal(legacy.body.receivedAt,undefined);assert.equal(calls,1);
+  for(const rows of [[{sCostado:'bad',dLat:999,dLong:-4}],[{sCostado:'same',dLat:41,dLong:-4},{sCostado:'same',dLat:42,dLong:-4}]]){
+   t+=61000;payload=rows;await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.equal(r.body.receivedAt,undefined);assert.deepEqual(r.body.positions,[]);
+   const normal=await f.c.interest(gps(A,[VA]));assert.equal(normal.body.status,'fresh');assert.equal(normal.body.receivedAt,undefined);assert.deepEqual(normal.body.positions,[]);
+  }
+  t+=61000;payload=[{sCostado:'same',dLat:41,dLong:-4},{sCostado:'same',dLat:41,dLong:-4}];await f.c.interest(gps(A,[VA]));await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.status,'fresh');assert.equal(r.body.positions.length,1);assert.equal(r.body.receivedAt,iso(t));
+ }finally{f.c.stop();}
+});
+test('GPS cache-only respects newer failure, pending and cross-context conflicts; valid receipt never re-aged',async()=>{
+ let t=clock,fail=false,calls=0;
+ const f=fixture({now:()=>t,fetchPositions:async variants=>{calls++;if(fail)throw Error('offline');return{data:Object.fromEntries(variants.map(v=>[v,[{sCostado:'shared',dLat:v===VA?41:42,dLong:-4}]])),meta:{cache:'refreshed',receivedAt:iso(t)}};}});
+ try{
+  await f.c.interest(gps(A,[VA]));await f.c.drain();let r=await f.c.interest(cachedGps());assert.equal(r.body.status,'fresh');assert.equal(r.body.receivedAt,iso(t));
+  t+=61000;fail=true;await f.c.interest(gps(A,[VA]));r=await f.c.interest(cachedGps());assert.equal(r.body.status,'pending');assert.equal(r.body.receivedAt,iso(clock));assert.equal(r.body.positions[0].ageSeconds,61);await f.c.drain();r=await f.c.interest(cachedGps());assert.equal(r.body.status,'unavailable');assert.equal(r.body.receivedAt,undefined);assert.deepEqual(r.body.positions,[]);
+  t+=31000;fail=false;await Promise.all([f.c.interest(gps(A,[VA])),f.c.interest(gps(B,[VB]))]);await f.c.drain();const count=calls,state=f.c.status();
+  for(const [route,shape] of [[A,VA],[B,VB]]){r=await f.c.interest(cachedGps(route,shape));assert.equal(r.body.status,'unavailable');assert.equal(r.body.receivedAt,undefined);assert.deepEqual(r.body.positions,[]);}assert.equal(calls,count);assert.deepEqual(f.c.status(),state);
+  f.inactive(true);assert.equal((await f.c.interest(cachedGps())).body.status,'unavailable');assert.deepEqual(f.c.status(),state);
+ }finally{f.c.stop();}
+});
+test('scoped GPS uses exact per-shape receivedAt/presence rather than legacy batch oldest or omitted key',async()=>{
+ let t=clock+10000,calls=0;
+ const f=fixture({now:()=>t,fetchPositions:async variants=>{calls++;return{data:Object.fromEntries(variants.map(v=>[v,v===VA?[{sCostado:'exact',dLat:41,dLong:-4}]:[]])),meta:{cache:'refreshed',receivedAt:iso(clock),shapeReceipts:{[VA]:{present:true,receivedAt:iso(clock+5000),cache:'fresh'},[VB]:{present:false,receivedAt:iso(clock+10000),cache:'refreshed'}}}};}});
+ try{
+  await Promise.all([f.c.interest(gps(A,[VA])),f.c.interest(gps(B,[VB]))]);await f.c.drain();const state=f.c.status();assert.equal(calls,1);
+  let r=await f.c.interest(cachedGps(A,VA));assert.equal(r.body.status,'fresh');assert.equal(r.body.receivedAt,iso(clock+5000));assert.equal(r.body.positions[0].receivedAt,iso(clock+5000));assert.equal(r.body.positions[0].ageSeconds,5);
+  r=await f.c.interest(cachedGps(B,VB));assert.equal(r.body.status,'unavailable');assert.equal(r.body.receivedAt,undefined);assert.deepEqual(r.body.positions,[]);assert.deepEqual(f.c.status(),state);
+  const normal=await f.c.interest(gps(A,[VA]));assert.equal(normal.body.positions[0].receivedAt,iso(clock));assert.equal(normal.body.receivedAt,undefined);const normalMissing=await f.c.interest(gps(B,[VB]));assert.equal(normalMissing.body.status,'fresh');assert.deepEqual(normalMissing.body.positions,[]);assert.equal(normalMissing.body.receivedAt,undefined);
+  t=clock+91000;r=await f.c.interest(cachedGps(A,VA));assert.equal(r.body.status,'fresh');assert.equal(r.body.positions[0].ageSeconds,86);assert.equal(r.body.receivedAt,iso(clock+5000));t=clock+96000;r=await f.c.interest(cachedGps(A,VA));assert.equal(r.body.status,'unavailable');assert.equal(calls,1);
+ }finally{f.c.stop();}
+});
