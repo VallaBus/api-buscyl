@@ -402,19 +402,26 @@ export function createLineFeed({ cached, upstream, positionsFor, now, snapshotDi
   }
   // Local-only plan for explicitly requested demand. The full line ZIP proves
   // identities; current validated service snapshots determine active service.
+  async function certificationPlan(){const {snapshot,checked}=await loadServicePlan();return {snapshot,checked};}
   async function interestPlan(request) {
     const {snapshot,checked}=await loadServicePlan();
     if(snapshot.line.iIdLinea!==request.routeId)throw Error('wrong_line');
     const t=now(),ahead=(realtimeSampling.lookAheadSeconds??1200)*1000,behind=(realtimeSampling.lookBehindSeconds??1200)*1000;
     if(!demandMembership){
-      const shapeIds=new Set(),stopIds=new Set();
-      for(const tr of staticIndex.trips.values())if(tr.route_id===snapshot.line.iIdLinea)shapeIds.add(tr.shape_id);
-      for(const row of staticIndex.times.values())if(staticIndex.trips.get(row.trip_id)?.route_id===snapshot.line.iIdLinea&&staticIndex.stops.has(row.stop_id))stopIds.add(row.stop_id);
-      demandMembership={shapeIds,stopIds};
+      const shapeIds=new Set(),stopIds=new Set(),shapeStops=new Map();
+      for(const tr of staticIndex.trips.values())if(tr.route_id===snapshot.line.iIdLinea){shapeIds.add(tr.shape_id);if(!shapeStops.has(tr.shape_id))shapeStops.set(tr.shape_id,new Set());}
+      for(const row of staticIndex.times.values()){
+        const trip=staticIndex.trips.get(row.trip_id);
+        if(trip?.route_id===snapshot.line.iIdLinea&&staticIndex.stops.has(row.stop_id)){stopIds.add(row.stop_id);shapeStops.get(trip.shape_id)?.add(row.stop_id);}
+      }
+      demandMembership={shapeIds,stopIds,shapeStops};
     }
     if(request.kind==='stop-predictions'){
-      const known=request.stopIds.filter(id=>demandMembership.stopIds.has(id));
+      const variant=request.shapeIds?.[0];
+      const known=request.stopIds.filter(id=>variant!==undefined?
+        routes.includes(variant)&&demandMembership.shapeStops.get(variant)?.has(id):demandMembership.stopIds.has(id));
       const active=known.filter(id=>snapshot.trips.some(tr=>
+        (variant===undefined||tr.trip.iIdLineaTrayecto===variant)&&
         Date.parse(tr.trip.dtHora)<=t+ahead&&Date.parse(tr.trip.dtHoraLlegada)>=t-behind&&
         tr.arrivals.some(a=>a.iIdParada===id)));
       return {known,active,predictions:(id,rows,receivedAt)=>makeStopPredictions(snapshot,
@@ -644,5 +651,5 @@ export function createLineFeed({ cached, upstream, positionsFor, now, snapshotDi
       res.writeHead(503, { 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify({ error: 'feed_unavailable', detail: error.message }));
     }
   }
-  return { serve, current, interestPlan, positionPlan, positionOutput, isAssociationCurrent, invalidateAssociations, cachedStopPredictions:()=>last?.predictions ?? [] };
+  return { serve, current, interestPlan, certificationPlan, positionPlan, positionOutput, isAssociationCurrent, invalidateAssociations, cachedStopPredictions:()=>last?.predictions ?? [] };
 }

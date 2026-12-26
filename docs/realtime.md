@@ -75,3 +75,68 @@ No variant requests are made for inactive scheduled service. Above 64 active
 variants the collector fails closed; failed chunks cause affected lines to be
 omitted, not silently reported as empty. This option is enabled by default for a configured line selection.
 TripUpdates and stop-prediction estimation budgets remain unchanged.
+
+### Exact-scope cached stop observations and optional predecessor admission
+
+The existing version-1 private demand endpoint accepts a single optional ETA
+`shapeIds` entry to scope the stop request to that exact GTFS variant. A scoped
+request must use stops served by that variant; inactive service does not dispatch.
+Existing unscoped ETA/GPS requests retain their original semantics.
+
+For a pure lookup of previously materialized observations, supply `cacheOnly:true`
+with `kind:"stop-predictions"`, exact `staticSha256`, one `shapeIds` variant,
+and one to eight `stopIds`. This validates the current published generation and
+variant-stop membership locally. It does not enqueue, refresh, re-materialize
+cross-context raw data, change demand counters, or reserve an origin request.
+Ordinary HTTP authorization and request-rate controls still apply. The response
+is HTTP 200 after successful scope validation (even if no cache is available)
+and contains `observations` per requested stop with exact `stopId`, `shapeId`,
+`status` and, for a successful receipt, `receivedAt`. Statuses:
+
+- `fresh`: genuine current prediction rows for that exact scope;
+- `fetched_no_eta`: a valid successful current receipt proves no genuine ETA for
+  that exact variant, not a miss, failure, stale response, malformed payload or
+  filtered/expired real estimate, or a previous empty receipt superseded by a
+  newer failed/pending refresh;
+- `pending`: the exact context already has an outstanding refresh;
+- `inactive`: no eligible service at that variant-stop;
+- `unavailable`: no valid proof, with a reason (for example `cache_miss`,
+  `cache_expired`, `source_error`, `source_invalid`, `eta_unusable_or_expired`,
+  or an origin budget/cooldown reason).
+
+Scoped ordinary demands also include those observations. Consumers must not
+interpret generic `availableStopIds` as proof of fetched-no-ETA. A generation
+change or a cold/restarted in-memory cache cannot fabricate empty-source proof.
+
+An optional private caller may explicitly mark an ordinary, exact-SHA,
+single-variant and single-stop demand `admissionClass:"auxiliary"`. This is not a
+new endpoint or budget bypass. The physical ledger permits **at most 50** such
+origin estimate attempts per Madrid service day, within (not additional to)
+the existing realtime and total origin caps. It is disabled by default;
+`ORIGIN_AUXILIARY_DAILY_MAX_REQUESTS` must be explicitly configured (0–50) by
+an operator. The durable ledger reserves and counts before each actual physical
+transport, including failures; cache hits and coalesced requests consume no new
+reservation. `/ready` and `/gtfs/status` budget diagnostics include additive
+`auxiliary:{limit,count,remaining}` while existing totals and limits stay
+unchanged. No autonomous predecessor selection or background retries occur in
+this API; the authorized consumer chooses at most one relevant earlier stop.
+
+### Experimental linked-only GTFS-RT under demand
+
+`LINE_DEMAND_LINK_MODE=disabled` (default) does not run the matcher. `shadow`
+can assess previously demanded, fresh real stop estimates and positions without
+new origin calls: exact static cohort, shape, date, held-out stop, two independently
+received rounds and movement/receipt thresholds must all agree. Independent ETA
+and route-only vehicle position APIs remain unchanged. `publish` is experimental
+and should never be enabled without independently verified actual positive links
+and false-positive review. Synthetic tests only establish mechanics.
+
+Private `/v1/gtfs/aggregate/linked-trip-updates` and
+`/v1/gtfs/aggregate/linked-vehicle-positions` return `FULL_DATASET` protobuf
+with only certified native trip/date identities, or an empty dataset in disabled/shadow
+or when no current proof survives. GET does not trigger a source query. A shared
+private demand token, if configured, applies; do not expose these feeds without
+private ingress. Vehicle payloads do not invent measurement timestamps. Existing
+route-only VP endpoint is not a suitable linked feed for an itinerary planner.
+A passenger requesting one stop cannot provide the multiple independent stop
+observations necessary to establish a trip identity; empty is expected.

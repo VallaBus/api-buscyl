@@ -71,8 +71,8 @@ export function proxyFetch(proxyUrl) {
 export function createService({getWorkerStatus=()=>({enabled:features().updates,state:'not_started',running:false}),verifiedLinks, baseUrl=process.env.ORIGIN_URL || 'https://jcylits.gmv.com/mobileappgatewayserviceapi/api/', fetchFn=process.env.OUTBOUND_PROXY_URL ? proxyFetch(process.env.OUTBOUND_PROXY_URL) : directFetch, timeout=numeric('ORIGIN_TIMEOUT_MS',10000), ttl={static:numeric('STATIC_TTL_MS',3600000),schedule:numeric('SCHEDULE_TTL_MS',300000),realtime:numeric('REALTIME_TTL_MS',15000)}, staleMs=numeric('STALE_MAX_MS',60000), vehicleRetentionMs=numeric('VEHICLE_RETENTION_MS',90000), maxEntries=numeric('CACHE_MAX_ENTRIES',500), now=()=>Date.now(), readLineManifest=readFile, readSnapshotFile=readFile, originBudget=createOriginBudget({directory:process.env.LINE_DATA_DIR || fileURLToPath(new URL('./data/lines/',import.meta.url))})}={}) {
  const enabled=features();
  const entries=new Map(), inflight=new Map(), vehicles=new Map();
- async function originFetch(url, options) {
-  const response = await originBudget.fetch(url, options, fetchFn);
+ async function originFetch(url, options, admissionClass) {
+  const response = await originBudget.fetch(url, options, fetchFn, admissionClass);
   const data = response.status === 429 ? {} : response.ok ? await response.json() : await response.json().catch(() => ({}));
   return {ok:response.ok, status:response.status, headers:response.headers, json:async()=>data};
  }
@@ -106,11 +106,11 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    results.some(r => r.meta.cache === 'refreshed') ? 'refreshed' : 'fresh',
    ...(stale ? {warning:'origin_unavailable'} : {})} };
  }
- async function upstream(path, params, body,deadline) {
+ async function upstream(path, params, body,deadline,admissionClass) {
   const url=new URL(path,baseUrl.endsWith('/')?baseUrl:baseUrl+'/'); for(const [k,v] of Object.entries(params))url.searchParams.set(k,v);
   const remaining=deadline===undefined?timeout:Math.min(timeout,Math.ceil(deadline-now()));
   if(!(remaining>0))throw Error('demand_expired');
-  const response=await originFetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(remaining)});
+  const response=await originFetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(remaining)},admissionClass);
   if(!response.ok) { const error = Error(`origin_http_${response.status}`); error.status = response.status;
    error.retryAfter = response.headers?.get?.('retry-after'); throw error; } return response.json();
  }
@@ -174,12 +174,12 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
  }) : null;
  const demandRT=enabled.rt&&enabled.selected&&enabled.rtMode==='demand'?createDemandRT({
    getPublishedInputs:()=>publishedInputs(lineDataDir,verifier),getLineFeed,now,
-   fetchEstimates:(id,deadline)=>cached('estimations:'+id,'realtime',()=>upstream('estimations',{routePointAppId:id},undefined,deadline)),
+   fetchEstimates:(id,deadline,admissionClass)=>cached('estimations:'+id,'realtime',()=>upstream('estimations',{routePointAppId:id},undefined,deadline,admissionClass)),
    fetchPositions:positionsFor,getBudgetStatus:()=>originBudget.status(),
    token:process.env.LINE_RT_DEMAND_TOKEN||'',vpEnabled:enabled.vp,predictionsEnabled:enabled.predictions,
    ttlMs:numeric('LINE_RT_DEMAND_TTL_MS',60000),maxAgeMs:Math.min(90000,numeric('LINE_REALTIME_MAX_AGE_MS',90000)),
    queueExpiryMs:numeric('LINE_RT_DEMAND_QUEUE_EXPIRY_MS',20000),negativeMs:numeric('LINE_RT_DEMAND_NEGATIVE_MS',30000),
-   maxQueue:numeric('LINE_RT_DEMAND_MAX_QUEUE',128),requestRate:numeric('LINE_RT_DEMAND_REQUESTS_PER_MINUTE',120)
+   maxQueue:numeric('LINE_RT_DEMAND_MAX_QUEUE',128),requestRate:numeric('LINE_RT_DEMAND_REQUESTS_PER_MINUTE',120),linkMode:process.env.LINE_DEMAND_LINK_MODE||'disabled'
  }) : null;
  const rtService=aggregateRT??demandRT;
  const server = http.createServer(async(req,res)=>{
@@ -201,6 +201,10 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
   if(u.pathname==='/realtime/interest'){
    if(!demandRT)return respond(404,{error:'realtime_demand_disabled'});
    return demandRT.serveInterest(req,res,respond);
+  }
+  if(u.pathname==='/gtfs/aggregate/linked-trip-updates'||u.pathname==='/gtfs/aggregate/linked-vehicle-positions'){
+   if(!demandRT)return respond(404,{error:'linked_realtime_disabled'});
+   return demandRT.serveLinked(req,res,u.pathname.split('/').at(-1).replace('linked-',''),respond);
   }
   if (u.pathname === '/gtfs/aggregate/trip-updates' || u.pathname === '/gtfs/aggregate/vehicle-positions' || u.pathname === '/gtfs/aggregate/stop-predictions') {
    if (!rtService) return respond(404,{error:'aggregate_realtime_disabled'});

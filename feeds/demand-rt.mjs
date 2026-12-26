@@ -2,6 +2,7 @@ import path from 'node:path';
 import { timingSafeEqual } from 'node:crypto';
 import gtfs from 'gtfs-realtime-bindings';
 import { freshStopPredictions } from './stop-predictions.mjs';
+import {createDemandLinker} from './demand-linker.mjs';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const HEX=/^[0-9a-f]{64}$/;
@@ -14,9 +15,18 @@ const err=(status,error)=>({status,body:{error}});
 function requestValid(r){
   if(!r||r.version!==1||typeof r.routeId!=='string'||!UUID.test(r.routeId)||
     (r.staticSha256!==undefined&&(typeof r.staticSha256!=='string'||!HEX.test(r.staticSha256))))return false;
-  const allowed=['version','kind','routeId','staticSha256',r.kind===ETA?'stopIds':'shapeIds'];
-  if(Object.keys(r).some(k=>!allowed.includes(k)))return false;
-  return r.kind===ETA?validIds(r.stopIds):r.kind===GPS&&(r.shapeIds===undefined||validIds(r.shapeIds));
+  if(r.kind===ETA){
+    const allowed=['version','kind','routeId','staticSha256','stopIds','shapeIds','cacheOnly','admissionClass'];
+    if(Object.keys(r).some(k=>!allowed.includes(k))||!validIds(r.stopIds))return false;
+    if(r.shapeIds!==undefined&&(!validIds(r.shapeIds)||r.shapeIds.length!==1))return false;
+    if(r.cacheOnly!==undefined&&r.cacheOnly!==true)return false;
+    if(r.admissionClass!==undefined&&r.admissionClass!=='auxiliary')return false;
+    if((r.cacheOnly===true||r.admissionClass==='auxiliary')&&(!HEX.test(r.staticSha256||'')||!r.shapeIds))return false;
+    if(r.admissionClass==='auxiliary'&&(r.cacheOnly||r.stopIds.length!==1))return false;
+    return true;
+  }
+  const allowed=['version','kind','routeId','staticSha256','shapeIds'];
+  return !Object.keys(r).some(k=>!allowed.includes(k))&&r.kind===GPS&&(r.shapeIds===undefined||validIds(r.shapeIds));
 }
 function tokenMatches(provided,token){
   if(!token)return true; // Deploy behind private ingress if no token configured.
@@ -45,7 +55,7 @@ function uniquePositions(rows) {
 export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fetchPositions,
   getBudgetStatus=()=>({}),now=Date.now,token='',vpEnabled=true,predictionsEnabled=true,
   ttlMs=60000,maxAgeMs=90000,queueExpiryMs=20000,negativeMs=30000,batchMs=200,
-  maxQueue=128,maxEntries=512,maxContexts=1024,requestRate=120}={}) {
+  maxQueue=128,maxEntries=512,maxContexts=1024,requestRate=120,linkMode='disabled'}={}) {
   if(!Number.isInteger(ttlMs)||ttlMs<1000||ttlMs>90000||!Number.isInteger(maxAgeMs)||maxAgeMs<ttlMs||maxAgeMs>90000||
     !Number.isInteger(queueExpiryMs)||queueExpiryMs<1000||queueExpiryMs>60000||
     !Number.isInteger(negativeMs)||negativeMs<1000||negativeMs>300000||
@@ -56,9 +66,10 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
     !Number.isInteger(batchMs)||batchMs<0||batchMs>1000)throw Error('invalid_demand_limits');
   let generation=null,stopped=false,busy=false,timer=null,rateWindow=-1,rateCount=0;
   let counters={interests:0,queued:0,coalesced:0,expired:0,failed:0,stopRefreshes:0,positionRefreshes:0};
+  const linker=createDemandLinker({mode:linkMode,now,maxAgeMs});
   const raw=new Map(), materialized=new Map(), pending=new Map(), attempts=new Map();
   function same(a,b){return !!a&&!!b&&a.generationId===b.generationId&&a.staticSha256===b.staticSha256;}
-  function reset(p){if(!same(generation,p)){generation=p;raw.clear();materialized.clear();pending.clear();}}
+  function reset(p){if(!same(generation,p)){generation=p;raw.clear();materialized.clear();pending.clear();linker.reset(p);}}
   async function current(){
     try{const p=await getPublishedInputs();
       if(!p?.generationId||!HEX.test(p.staticSha256||'')||!Array.isArray(p.expected))throw Error('invalid_generation');
@@ -70,6 +81,7 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
     if(b.blocked)return 'origin_access_blocked';
     if(Number.isFinite(b.cooldownUntil)&&b.cooldownUntil>t)return 'origin_cooldown';
     if(b.configured===false)return 'origin_budget_unconfigured';
+    if(b.available===false)return 'origin_budget_unavailable';
     if(b.remaining?.total===0||b.remaining?.realtime===0||b.limits?.total===0||b.limits?.realtime===0)return 'origin_budget_exhausted';
     return null;
   }
@@ -92,21 +104,38 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
   }
   function materialize(kind,route,id,plan,entry){
     const rows=rowsFor(kind,route,id,plan,entry);
-    boundedSet(materialized,contextKey(kind,route,id),{kind,route,id,at:entry.at,rows},maxContexts);
+    boundedSet(materialized,contextKey(kind,route,id),{kind,route,id,at:entry.at,rows,sourceValid:entry.sourceValid,realShapes:entry.realShapes,failureAt:entry.failureAt,failureReason:entry.failureReason},maxContexts);
     return rows;
   }
   function schedule(){
     if(stopped||busy||timer||!pending.size)return;
     timer=setTimeout(()=>{timer=null;void drain();},batchMs);timer.unref?.();
   }
-  function failure(k){guard(k,now()+negativeMs);counters.failed++;}
+  function failure(k,reason='source_error'){
+    const at=now();guard(k,at+negativeMs,reason);counters.failed++;
+    // A newer failed refresh supersedes a successful empty receipt as proof
+    // for auxiliary admission, even after the negative retry guard expires or
+    // another normal read re-materializes the still-age-valid raw receipt.
+    const mark=entry=>{if(entry&&entry.at<=at){entry.failureAt=at;entry.failureReason=reason;}};
+    mark(raw.get(k));
+    for(const entry of materialized.values())if(key(entry.kind,entry.id)===k)mark(entry);
+    if(linkMode!=='disabled'){const split=k.indexOf(':');linker.invalidateSource(k.slice(0,split),k.slice(split+1));}
+  }
+  function preserveFailure(k,entry){
+    const keep=old=>{if(Number.isFinite(old?.failureAt)&&old.failureAt>=entry.at&&
+      (!Number.isFinite(entry.failureAt)||old.failureAt>entry.failureAt)){
+      entry.failureAt=old.failureAt;entry.failureReason=old.failureReason;
+    }};
+    keep(raw.get(k));
+    for(const old of materialized.values())if(key(old.kind,old.id)===k)keep(old);
+  }
   // Distinct keys cannot be silently evicted from the admission guard before
   // their minimum retry interval. Saturation fails closed rather than bypassing TTL.
   function pruneAttempts(){for(const [k,v] of attempts)if(v.next<=now())attempts.delete(k);}
-  function guard(k,until){
+  function guard(k,until,reason='retry_guard'){
     pruneAttempts();
     if(!attempts.has(k)&&attempts.size>=maxEntries*4)return false;
-    attempts.set(k,{next:until});return true;
+    attempts.set(k,{next:until,reason});return true;
   }
   async function drain(){
     if(busy||stopped)return;busy=true;
@@ -124,7 +153,7 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
           if(j.expiry<=now()){pending.delete(j.key);counters.expired++;continue;}
           const valid=[];
           for(const context of j.contexts.values()){
-            const req={kind:j.kind,routeId:context.route,...(j.kind===ETA?{stopIds:[j.id]}:{shapeIds:[j.id]})};
+            const req={kind:j.kind,routeId:context.route,...(j.kind===ETA?{stopIds:[j.id],...(context.shapeIds?{shapeIds:context.shapeIds}:{})}:{shapeIds:[j.id]})};
             try{const plan=await planFor(p,req);if(plan?.active.includes(j.id))valid.push({...context,plan});}catch{}
           }
           if(!valid.length){pending.delete(j.key);continue;}
@@ -142,7 +171,7 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
         try{
           let result;
           const deadline=Math.min(...dispatch.map(j=>j.expiry));
-          if(first.kind===ETA){counters.stopRefreshes++;result=await fetchEstimates(dispatch[0].id,deadline);}
+          if(first.kind===ETA){counters.stopRefreshes++;result=await fetchEstimates(dispatch[0].id,deadline,dispatch[0].admissionClass);}
           else{counters.positionRefreshes++;result=await fetchPositions(dispatch.map(j=>j.id),deadline);}
           if(stopped||!same(p,await current().catch(()=>null)))continue;
           const at=receipt(result,now(),maxAgeMs);
@@ -153,23 +182,99 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
             // Keep only bounded public source fields; never retain arbitrary
             // response objects from the origin in demand entries.
             const data=j.kind===ETA?values.filter(x=>x&&x.iIdParada===j.id&&typeof x.iIdLineaTrayecto==='string'&&UUID.test(x.iIdLineaTrayecto)&&typeof x.iIdExpedicionOPR==='string'&&x.iIdExpedicionOPR.length<=128&&typeof x.dtHora==='string'&&x.dtHora.length<=64)
-              .map(x=>({iIdParada:x.iIdParada,iIdLineaTrayecto:x.iIdLineaTrayecto,iIdExpedicionOPR:x.iIdExpedicionOPR,dtHora:x.dtHora,bReal:x.bReal===true}))
+              .map(x=>({iIdParada:x.iIdParada,iIdLineaTrayecto:x.iIdLineaTrayecto,iIdExpedicionOPR:x.iIdExpedicionOPR,dtHora:x.dtHora,bReal:x.bReal===true,...(linkMode!=='disabled'&&Number.isFinite(x.iMetros)?{iMetros:x.iMetros}:{}),...(linkMode!=='disabled'&&Number.isFinite(x.iMinutos)?{iMinutos:x.iMinutos}:{})}))
               :values.filter(x=>x&&['string','number'].includes(typeof x.sCostado)&&String(x.sCostado).length<=128&&Number.isFinite(x.dLat)&&Number.isFinite(x.dLong))
               .map(x=>({sCostado:x.sCostado,dLat:x.dLat,dLong:x.dLong}));
-            const entry={data,at};
+            // Lookback no-ETA proof must retain full stop-response quality.
+            const sourceValid=j.kind===ETA?values.every(x=>x&&x.iIdParada===j.id&&typeof x.iIdLineaTrayecto==='string'&&UUID.test(x.iIdLineaTrayecto)&&
+              typeof x.bReal==='boolean'&&typeof x.dtHora==='string'&&x.dtHora.length<=64&&Number.isFinite(Date.parse(x.dtHora))&&
+              typeof x.iIdExpedicionOPR==='string'&&(!x.bReal||x.iIdExpedicionOPR.trim())&&x.iIdExpedicionOPR.length<=128):undefined;
+            const realShapes=j.kind===ETA?[...new Set(data.filter(x=>x.bReal).map(x=>x.iIdLineaTrayecto))]:undefined;
+            const entry={data,at,sourceValid,realShapes};
+            preserveFailure(j.key,entry);
+            if(linkMode!=='disabled'){
+              const prior=raw.get(j.key),valid=j.kind===ETA?sourceValid===true:data.length===values.length&&data.every(v=>String(v.sCostado).trim()&&Math.abs(v.dLat)<=90&&Math.abs(v.dLong)<=180);
+              const sameReceipt=prior?.at===entry.at,contradiction=sameReceipt&&JSON.stringify(prior.data)!==JSON.stringify(entry.data);
+              if(contradiction){linker.invalidateSource(j.kind,j.id);raw.delete(j.key);for(const [k,v] of materialized)if(v.kind===j.kind&&v.id===j.id)materialized.delete(k);throw Error('contradictory_source_receipt');}
+              const superseded=Number.isFinite(entry.failureAt)&&entry.failureAt>=entry.at;
+              // Auxiliary lookback never supplies a new positive linker round.
+              // A repeat may retain eligibility, but cannot renew receipt time.
+              entry.linkEligible=valid&&!superseded&&j.admissionClass!=='auxiliary'&&
+                (result.meta.cache==='refreshed'&&(!prior||entry.at>prior.at)||sameReceipt&&prior.linkEligible===true);
+              if(entry.linkEligible){entry.linkScopes=sameReceipt?prior.linkScopes:new Map([...j.contexts.values()].filter(c=>c.normalInterest).map(c=>[c.route,c.linkShapeIds??null]));}
+              if(entry.linkEligible&&result.meta.cache==='refreshed'&&!sameReceipt)linker.sourceChanged(j.kind,j.id,entry,prior);
+              else if(!entry.linkEligible||!valid||superseded)linker.invalidateSource(j.kind,j.id);
+            }
             boundedSet(raw,j.key,entry,maxEntries);
             guard(j.key,at+ttlMs);
             // Context additions during transport share this receipt.
             for(const context of j.contexts.values())materialize(j.kind,context.route,j.id,context.plan,entry);
           }
-        }catch{for(const j of dispatch)failure(j.key);}
+          if(linkMode!=='disabled'){
+            const affected=new Set(dispatch.filter(j=>j.admissionClass!=='auxiliary').flatMap(j=>[...j.contexts.keys()]));
+            for(const route of affected){try{
+              const {feed,directory}=await getLineFeed(route);
+              if(path.basename(directory)!==p.lineGenerations[route]||!same(p,await current())){linker.invalidate(route,true);continue;}
+              const plan=await feed.certificationPlan();if(!same(p,await current()))continue;
+              const samples=[...materialized.values()].filter(x=>x.route===route).flatMap(x=>{const e=raw.get(key(x.kind,x.id));if(!e?.linkEligible||!e.linkScopes?.has(route)||Number.isFinite(e.failureAt)&&e.failureAt>=e.at)return [];const scope=e.linkScopes.get(route);return [{kind:x.kind,id:x.id,...e,data:x.kind===ETA&&scope?e.data.filter(v=>scope.includes(v.iIdLineaTrayecto)):e.data}];});
+              linker.observe(p,route,plan,samples);
+            }catch{linker.invalidate(route,true);}}
+          }
+        }catch(error){for(const j of dispatch)failure(j.key,error?.code==='origin_auxiliary_budget_exhausted'?'origin_auxiliary_budget_exhausted':'source_error');}
         finally{for(const j of dispatch)if(pending.get(j.key)===j)pending.delete(j.key);}
       }
     }finally{busy=false;schedule();}
   }
+  function scopedObservations(r,p,plan){
+    const shapeId=r.shapeIds[0],active=new Set(plan.active),observations=[],predictions=[];
+    const matching=same(generation,p);
+    for(const stopId of r.stopIds){
+      const k=key(ETA,stopId),base={stopId,shapeId};
+      if(!active.has(stopId)){observations.push({...base,status:'inactive',reason:'inactive_service'});continue;}
+      const entry=matching?materialized.get(contextKey(ETA,r.routeId,stopId)):null;
+      const job=matching?pending.get(k):null;
+      const queued=job?.contexts.has(r.routeId)&&job.expiry>now();
+      if(ageOk(entry)){
+        const rows=freshStopPredictions(entry.rows.filter(x=>x.shapeId===shapeId&&x.stopId===stopId&&x.routeId===r.routeId),now(),maxAgeMs);
+        const receivedAt=new Date(entry.at).toISOString();
+        if(rows.length){predictions.push(...rows);observations.push({...base,status:'fresh',receivedAt});continue;}
+        if(queued){observations.push({...base,status:'pending',reason:'queued'});continue;}
+        if(Number.isFinite(entry.failureAt)&&entry.failureAt>=entry.at){
+          observations.push({...base,status:'unavailable',reason:entry.failureReason||'source_error'});continue;
+        }
+        if(entry.sourceValid===true&&!entry.realShapes?.includes(shapeId)){
+          observations.push({...base,status:'fetched_no_eta',receivedAt});continue;
+        }
+        observations.push({...base,status:'unavailable',reason:entry.sourceValid===true?'eta_unusable_or_expired':'source_invalid'});continue;
+      }
+      if(queued){observations.push({...base,status:'pending',reason:'queued'});continue;}
+      const prior=matching?attempts.get(k):null;
+      const auxReason=r.admissionClass==='auxiliary'&&(getBudgetStatus().auxiliary?.remaining??0)<=0?'origin_auxiliary_budget_exhausted':null;
+      const reason=budgetError()||auxReason||(prior?.next>now()?prior.reason:null)||(entry?'cache_expired':'cache_miss');
+      observations.push({...base,status:'unavailable',reason});
+    }
+    return {observations,predictions};
+  }
+  async function cacheInterest(r){
+    let p,plan;
+    try{
+      p=await getPublishedInputs();if(!p?.generationId||!HEX.test(p.staticSha256||'')||!Array.isArray(p.expected))throw Error('invalid_generation');
+      if(r.staticSha256!==p.staticSha256)return err(409,'static_generation_mismatch');
+      plan=await planFor(p,r);if(!plan)return err(404,'unknown_route');
+      if(!same(p,await getPublishedInputs()))return err(409,'static_generation_mismatch');
+    }catch{return err(503,'aggregate_unavailable');}
+    if(r.stopIds.some(id=>!plan.known.includes(id)))return err(400,'unknown_route_stop_or_shape');
+    const {observations,predictions}=scopedObservations(r,p,plan);
+    const availableStopIds=observations.filter(o=>['fresh','fetched_no_eta'].includes(o.status)).map(o=>o.stopId);
+    const pendingStopIds=observations.filter(o=>o.status==='pending').map(o=>o.stopId);
+    const unavailableStopIds=observations.filter(o=>['unavailable','inactive'].includes(o.status)).map(o=>o.stopId);
+    return {status:200,body:{version:1,kind:ETA,routeId:r.routeId,staticSha256:p.staticSha256,generationId:p.generationId,cacheOnly:true,
+      status:pendingStopIds.length?'pending':availableStopIds.length?'fresh':'unavailable',coverage:{sourceCoverage:'unknown',partial:availableStopIds.length!==r.stopIds.length,requestedStopIds:r.stopIds,availableStopIds,pendingStopIds,unavailableStopIds},observations,predictions}};
+  }
   async function interest(r){
     if(!requestValid(r))return err(400,'invalid_interest');
     if(stopped||r.kind===ETA&&!predictionsEnabled||r.kind===GPS&&!vpEnabled)return err(404,'demand_kind_disabled');
+    if(r.cacheOnly)return cacheInterest(r);
     let p,plan;
     try{
       p=await current();if(r.staticSha256&&r.staticSha256!==p.staticSha256)return err(409,'static_generation_mismatch');
@@ -181,19 +286,20 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
     const pendingIds=[],availableIds=[],unavailableIds=[],rows=[];let queueFull=false;
     const active=new Set(plan.active);
     const blocked=budgetError();
+    const auxBlocked=r.admissionClass==='auxiliary'&&(getBudgetStatus().auxiliary?.remaining??0)<=0;
     pruneAttempts();
     for(const id of requested){
       if(!active.has(id)){unavailableIds.push(id);continue;}
       const k=key(r.kind,id),entry=raw.get(k);
       if(ageOk(entry)){availableIds.push(id);rows.push(...materialize(r.kind,r.routeId,id,plan,entry));}
       if(entry&&ageOk(entry)&&now()-entry.at<ttlMs)continue;
-      if(blocked){unavailableIds.push(id);continue;}
+      if(blocked||auxBlocked){unavailableIds.push(id);continue;}
       const job=pending.get(k);
       const pendingContexts=[...pending.values()].reduce((n,j)=>n+j.contexts.size,0);
-      if(job){if(job.contexts.has(r.routeId)||job.contexts.size<128&&pendingContexts<maxContexts){job.contexts.set(r.routeId,{route:r.routeId,plan});pendingIds.push(id);counters.coalesced++;}else{unavailableIds.push(id);queueFull=true;}continue;}
+      if(job){if(job.contexts.has(r.routeId)||job.contexts.size<128&&pendingContexts<maxContexts){const priorContext=job.contexts.get(r.routeId),normal=r.admissionClass!=='auxiliary';const linkShapeIds=normal?(priorContext?.normalInterest?(priorContext.linkShapeIds===null||!r.shapeIds?null:[...new Set([...priorContext.linkShapeIds,...r.shapeIds])]):r.shapeIds??null):priorContext?.linkShapeIds;job.contexts.set(r.routeId,{route:r.routeId,plan,shapeIds:r.shapeIds,normalInterest:normal||priorContext?.normalInterest===true,linkShapeIds});if(r.admissionClass!=='auxiliary')job.admissionClass=undefined;pendingIds.push(id);counters.coalesced++;}else{unavailableIds.push(id);queueFull=true;}continue;}
       if(attempts.has(k)){unavailableIds.push(id);continue;}
       if(pending.size>=maxQueue||pendingContexts>=maxContexts||!guard(k,now()+Math.max(ttlMs,queueExpiryMs))){unavailableIds.push(id);queueFull=true;continue;}
-      pending.set(k,{key:k,kind:r.kind,id,expiry:now()+queueExpiryMs,contexts:new Map([[r.routeId,{route:r.routeId,plan}]])});pendingIds.push(id);counters.queued++;
+      pending.set(k,{key:k,kind:r.kind,id,expiry:now()+queueExpiryMs,admissionClass:r.admissionClass,contexts:new Map([[r.routeId,{route:r.routeId,plan,shapeIds:r.kind===ETA?r.shapeIds:undefined,normalInterest:r.admissionClass!=='auxiliary',linkShapeIds:r.admissionClass!=='auxiliary'?r.shapeIds??null:undefined}]])});pendingIds.push(id);counters.queued++;
     }
     counters.interests++;schedule();
     const status=pendingIds.length?'pending':availableIds.length?'fresh':'unavailable';
@@ -202,6 +308,8 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
         {requestedShapeIds:requested,pendingShapeIds:pendingIds,availableShapeIds:availableIds,unavailableShapeIds:unavailableIds})};
     const body={version:1,kind:r.kind,routeId:r.routeId,status,generationId:p.generationId,staticSha256:p.staticSha256,coverage,
       ...(r.kind===ETA?{predictions:rows}:{positions:uniquePositions([...materialized.values()].filter(x=>x.kind===GPS&&ageOk(x)).flatMap(x=>x.rows)).filter(x=>x.routeId===r.routeId&&requested.includes(x.shapeId)&&active.has(x.shapeId)).map(x=>({...x,ageSeconds:Math.floor((now()-Date.parse(x.receivedAt))/1000)}))})};
+    if(r.kind===ETA&&r.shapeIds){const scoped=scopedObservations(r,p,plan);body.predictions=scoped.predictions;body.observations=scoped.observations;}
+    if(auxBlocked&&!availableIds.length&&!pendingIds.length&&active.size)return {status:429,body:{...body,error:'origin_auxiliary_budget_exhausted'}};
     if(queueFull&&!availableIds.length&&!pendingIds.length)return {status:429,body:{...body,error:'interest_queue_full'}};
     if(blocked&&!availableIds.length&&!pendingIds.length&&active.size)return {status:blocked==='origin_cooldown'||blocked==='origin_budget_exhausted'?429:503,body:{...body,error:blocked}};
     return {status:pendingIds.length?202:200,body};
@@ -240,7 +348,14 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
       'X-Oldest-Received-At':r.oldestReceipt,'X-Coverage':'unknown','X-Vehicle-Timestamp-Source':'unknown'});
     res.end(r.body);
   }
-  function status(){return {enabled:true,mode:'demand',pending:pending.size,materialized:materialized.size,counters:{...counters}};}
+  async function serveLinked(req,res,kind,respond){
+    if(req.method!=='GET')return respond(405,{error:'method_not_allowed'});
+    if(!tokenMatches(req.headers?.authorization,token))return respond(401,{error:'unauthorized_interest'});
+    let p;try{p=await current();}catch{return respond(503,{error:'aggregate_unavailable'});}
+    const body=linker.feed(p,kind);
+    res.writeHead(200,{'content-type':'application/x-protobuf','cache-control':'no-store','X-Generation-Id':p.generationId,'X-Static-Sha256':p.staticSha256,'X-Linked-Mode':linkMode});res.end(body);
+  }
+  function status(){return {enabled:true,mode:'demand',pending:pending.size,materialized:materialized.size,counters:{...counters},...(linkMode!=='disabled'?{linked:linker.status()}:{})};}
   function stop(){stopped=true;clearTimeout(timer);timer=null;pending.clear();}
-  return {interest,serveInterest,serve,snapshot,status,drain,stop};
+  return {interest,serveInterest,serve,serveLinked,snapshot,status,drain,stop};
 }

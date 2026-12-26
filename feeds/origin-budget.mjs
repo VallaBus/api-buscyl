@@ -37,13 +37,14 @@ function config(env) {
  const total=integer(env,'ORIGIN_DAILY_MAX_REQUESTS',5000);
  const staticMax=integer(env,'ORIGIN_STATIC_DAILY_MAX_REQUESTS',Math.min(3000,Math.floor(total*0.6)));
  const realtime=integer(env,'ORIGIN_REALTIME_DAILY_MAX_REQUESTS',Math.min(2000,total-Math.floor(total*0.6)));
+ const auxiliary=integer(env,'ORIGIN_AUXILIARY_DAILY_MAX_REQUESTS',0);
  const interval=integer(env,'ORIGIN_MIN_INTERVAL_MS',1000);
  const concurrency=integer(env,'ORIGIN_MAX_CONCURRENT',1);
  const failures=integer(env,'ORIGIN_FAILURE_THRESHOLD',3);
  const backoff=integer(env,'ORIGIN_FAILURE_BACKOFF_MS',30000);
- if(concurrency<1 || concurrency>16 || failures<1 || backoff<1000 ||
+ if(auxiliary<0 || auxiliary>50 || concurrency<1 || concurrency>16 || failures<1 || backoff<1000 ||
     (total!==null && realtime!==null && realtime>total)) throw Error('Invalid origin budget configuration');
- return {total, staticMax, realtime, interval, concurrency, failures, backoff,
+ return {total, staticMax, realtime, auxiliary, interval, concurrency, failures, backoff,
   configured:[total,staticMax,realtime,interval].every(v=>v!==null)};
 }
 function atomic(file, data) {
@@ -97,6 +98,7 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
     if(ledger.version!==1 || !/^\d{4}-\d{2}-\d{2}$/.test(ledger.day) ||
        !['static','realtime','total'].every(k=>Number.isSafeInteger(ledger.counts?.[k]) && ledger.counts[k]>=0) ||
        ledger.counts.total!==ledger.counts.static+ledger.counts.realtime ||
+       (ledger.auxiliary!==undefined&&(!/^\d{4}-\d{2}-\d{2}$/.test(ledger.auxiliary?.day||'')||ledger.auxiliary.day>ledger.day||!Number.isSafeInteger(ledger.auxiliary.count)||ledger.auxiliary.count<0||ledger.auxiliary.count>50||ledger.auxiliary.day===ledger.day&&ledger.auxiliary.count>ledger.counts.realtime)) ||
        !Number.isFinite(ledger.cooldownUntil) || !Number.isFinite(ledger.lastStart) ||
        !Number.isSafeInteger(ledger.failures) || ledger.failures<0 || typeof ledger.blocked!=='boolean' ||
        ![null,'rate_limit','transport'].includes(ledger.cooldownReason))
@@ -123,7 +125,7 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
  function rollover(t) {
   const day=dayKey(t);
   if(day<ledger.day) throw fault('origin_clock_reversed');
-  if(day!==ledger.day){ledger.day=day;ledger.counts={static:0,realtime:0,total:0};save();}
+  if(day!==ledger.day){ledger.day=day;ledger.counts={static:0,realtime:0,total:0};if(ledger.auxiliary)ledger.auxiliary={day,count:0};save();}
  }
  async function slot() {
   if(active<cfg.concurrency){active++;return;}
@@ -131,8 +133,10 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
   await new Promise(resolve=>waiting.push(resolve));
  }
  function release(){if(waiting.length)waiting.shift()();else active--;}
- async function fetchOrigin(url, options, fetchFn) {
+ async function fetchOrigin(url, options, fetchFn, admissionClass) {
   const kind=classify(url);
+  const aux=admissionClass==='auxiliary';
+  if(admissionClass!==undefined&&(!aux||kind!=='realtime'||!new URL(url).pathname.endsWith('/estimations')))throw fault('origin_admission_class_invalid');
   await open();
   await slot();
   try {
@@ -153,11 +157,13 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
      resetAt:new Date(ledger.cooldownUntil).toISOString(),
      retryAfter:String(Math.ceil((ledger.cooldownUntil-t)/1000))});
     const c=ledger.counts;
+    const auxCount=ledger.auxiliary?.day===ledger.day?ledger.auxiliary.count:0;
+    if(aux&&auxCount>=cfg.auxiliary)throw fault('origin_auxiliary_budget_exhausted',{resetAt:resetAt(t)});
     const reserve=kind==='static' ? Math.max(0,cfg.realtime-c.realtime) : 0;
     if(c.total>=cfg.total || c[kind]>=(kind==='static'?cfg.staticMax:cfg.realtime) ||
        c.total>=cfg.total-reserve) throw fault('origin_budget_exhausted',{resetAt:resetAt(t)});
     if(t<nextStart) return {wait:nextStart-t};
-    c.total++;c[kind]++;ledger.lastStart=t;nextStart=t+cfg.interval;
+    c.total++;c[kind]++;if(aux)ledger.auxiliary={day:ledger.day,count:auxCount+1};ledger.lastStart=t;nextStart=t+cfg.interval;
     save(); // A crash after this point never refunds the attempt.
     nextStart=now()+cfg.interval;
     let promise;
@@ -188,9 +194,11 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
  function status() {
   const t=now(), day=dayKey(t);
   const counts=ledger?(ledger.day===day?{...ledger.counts}:{total:0,static:0,realtime:0}):null;
+  const auxCount=ledger?(ledger.auxiliary?.day===day?ledger.auxiliary.count:0):null;
   return {configured:cfg.configured,available:!!ledger&&!lost&&!closed,
    day,ledgerDay:ledger?.day || null,resetAt:resetAt(t),
    counts,limits:{total:cfg.total,static:cfg.staticMax,realtime:cfg.realtime},
+   auxiliary:{limit:cfg.auxiliary,count:auxCount,remaining:auxCount===null?null:Math.max(0,Math.min(cfg.auxiliary-auxCount,cfg.total-counts.total,cfg.realtime-counts.realtime))},
    remaining:counts?{total:Math.max(0,cfg.total-counts.total),
     static:Math.max(0,Math.min(cfg.staticMax-counts.static,cfg.total-counts.total-Math.max(0,cfg.realtime-counts.realtime))),
     realtime:Math.max(0,Math.min(cfg.realtime-counts.realtime,cfg.total-counts.total))}:null,

@@ -216,3 +216,20 @@ test('default budget is finite and blank uses defaults; explicit zero and invali
  finally{budget.close();await rm(directory,{recursive:true,force:true});}
  assert.throws(()=>createOriginBudget({env:{ORIGIN_MIN_INTERVAL_MS:'bad'},directory}),/Invalid/);
 });
+
+
+test('optional auxiliary cap is durable and counted only inside ordinary realtime and total physical calls',async()=>{
+ const directory=await mkdtemp(path.join(tmpdir(),'budget-auxiliary-'));let clock=Date.parse('2026-03-28T12:00Z'),calls=0;
+ const opts={directory,now:()=>clock,env:{...env,ORIGIN_DAILY_MAX_REQUESTS:'500',ORIGIN_STATIC_DAILY_MAX_REQUESTS:'0',ORIGIN_REALTIME_DAILY_MAX_REQUESTS:'500',ORIGIN_AUXILIARY_DAILY_MAX_REQUESTS:'2'}};
+ let b=createOriginBudget(opts);const fetch=async()=>{calls++;return reply();};
+ try{
+  await b.fetch(url('estimations'),{},fetch,'auxiliary');await b.fetch(url('estimations'),{},fetch,'auxiliary');
+  await assert.rejects(b.fetch(url('estimations'),{},fetch,'auxiliary'),code('origin_auxiliary_budget_exhausted'));
+  await assert.rejects(b.fetch(url('vehiclestatus/vehiclepositions'),{},fetch,'auxiliary'),code('origin_admission_class_invalid'));
+  await b.fetch(url('estimations'),{},fetch);assert.equal(calls,3);assert.deepEqual(b.status().counts,{static:0,realtime:3,total:3});assert.deepEqual(b.status().auxiliary,{limit:2,count:2,remaining:0});
+  b.close();await delay();b=createOriginBudget(opts);
+  await assert.rejects(b.fetch(url('estimations'),{},fetch,'auxiliary'),code('origin_auxiliary_budget_exhausted'));assert.equal(calls,3);
+  clock=Date.parse(resetAt(clock));await b.fetch(url('estimations'),{},fetch,'auxiliary');assert.equal(calls,4);assert.deepEqual(b.status().auxiliary,{limit:2,count:1,remaining:1});
+ }finally{b.close();await delay();await rm(directory,{recursive:true,force:true});}
+ assert.throws(()=>createOriginBudget({env:{ORIGIN_AUXILIARY_DAILY_MAX_REQUESTS:'51'},directory}),/Invalid/);
+});

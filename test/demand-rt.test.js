@@ -14,7 +14,7 @@ function fixture(opts={}){
    directory:'/data/'+published.lineGenerations[route],
    feed:{interestPlan:async req=>{
     const ids=req.kind==='stop-predictions'?req.stopIds:[...(req.shapeIds??[route===A?VA:VB])];
-    const known=ids.filter(i=>req.kind==='stop-predictions'?[S,T,U].includes(i):i===(route===A?VA:VB));
+    const known=ids.filter(i=>req.kind==='stop-predictions'?[S,T,U].includes(i)&&(!req.shapeIds||req.shapeIds[0]===(route===A?VA:VB)):i===(route===A?VA:VB));
     return {known,active:inactive?[]:known,predictions:(stop,rows,receivedAt)=>makeStopPredictions(
       {line:{iIdLinea:route},date:'2030-01-01',trips:[{trip:{iIdExpedicion:'trip',iIdLineaTrayecto:route===A?VA:VB},arrivals:[{iIdParada:stop}]}]},
       rows.map(e=>({...e,receivedAt})),{stopCodes:new Map([[stop,stop]]),tripHeadsigns:new Map([['trip@20300101','Destination']])})};
@@ -94,4 +94,91 @@ test('generation change during inflight discards result, transport receives queu
   f.change();release();await pending;
   assert.equal((await f.c.snapshot('stop-predictions')).status,503);
  }finally{f.c.stop();}
+});
+
+const scoped=(extras={})=>({...eta(),shapeIds:[VA],...extras});
+test('cache-only exact scope is a pure materialized read, never coalesces/enqueues or counts interests',async()=>{
+ const f=fixture();try {
+  const before=f.c.status();let r=await f.c.interest(scoped({cacheOnly:true,stopIds:[S,T,U]}));
+  assert.equal(r.status,200);assert.deepEqual(r.body.observations.map(x=>x.reason),['cache_miss','cache_miss','cache_miss']);assert.deepEqual(f.c.status(),before);
+  assert.equal((await f.c.interest(scoped({cacheOnly:true,staticSha256:undefined}))).status,400);
+  assert.equal((await f.c.interest(scoped({cacheOnly:true,shapeIds:[VB]}))).status,400);
+  assert.equal((await f.c.interest(scoped({cacheOnly:true,staticSha256:'b'.repeat(64)}))).status,409);
+  await f.c.interest(scoped());const pending=f.c.status();r=await f.c.interest(scoped({cacheOnly:true}));
+  assert.equal(r.body.observations[0].status,'pending');assert.deepEqual(f.c.status(),pending);
+  await f.c.drain();const materialized=f.c.status();r=await f.c.interest(scoped({cacheOnly:true}));
+  assert.equal(r.body.observations[0].status,'fresh');assert.equal(r.body.predictions[0].shapeId,VA);assert.equal(r.body.predictions[0].stopId,S);assert.deepEqual(f.c.status(),materialized);
+  f.advance(91000);r=await f.c.interest(scoped({cacheOnly:true}));assert.equal(r.body.observations[0].status,'unavailable');assert.equal(f.counts().stops,1);assert.deepEqual(f.c.status(),materialized);
+  f.change();r=await f.c.interest(scoped({cacheOnly:true,staticSha256:'b'.repeat(64)}));assert.equal(r.body.observations[0].reason,'cache_miss');assert.deepEqual(f.c.status(),materialized);
+ }finally{f.c.stop();}
+});
+test('successful exact empty receipt is proof, malformed response or failed attempt is not',async()=>{
+ let payload=[],fail=false;
+ const f=fixture({fetchEstimates:async()=>{if(fail)throw Error('offline');return{data:payload,meta:{cache:'refreshed',receivedAt:iso(clock)}};}});
+ try{
+  await f.c.interest(scoped());await f.c.drain();let r=await f.c.interest(scoped({cacheOnly:true}));
+  assert.deepEqual(r.body.observations,[{stopId:S,shapeId:VA,status:'fetched_no_eta',receivedAt:iso(clock)}]);assert.equal(r.body.status,'fresh');
+  // Scoped normal request exposes the same proof without changing old unscoped responses.
+  r=await f.c.interest(scoped());assert.equal(r.body.observations[0].status,'fetched_no_eta');
+  const old=await f.c.interest(eta());assert.equal(old.body.observations,undefined);
+  payload=[{iIdParada:T,iIdLineaTrayecto:VA,bReal:true}];await f.c.interest(scoped({stopIds:[T]}));await f.c.drain();
+  r=await f.c.interest(scoped({cacheOnly:true,stopIds:[T]}));assert.equal(r.body.observations[0].reason,'source_invalid');
+  fail=true;await f.c.interest(scoped({stopIds:[U]}));await f.c.drain();r=await f.c.interest(scoped({cacheOnly:true,stopIds:[U]}));assert.equal(r.body.observations[0].reason,'source_error');
+  f.inactive(true);r=await f.c.interest(scoped({cacheOnly:true}));assert.equal(r.body.observations[0].status,'inactive');
+ }finally{f.c.stop();}
+});
+test('auxiliary singleton admission is opt-in and coalesces to normal physical refresh',async()=>{
+ let classes=[];const f=fixture({fetchEstimates:async(id,deadline,kind)=>{classes.push(kind);return{data:[],meta:{cache:'refreshed',receivedAt:iso(clock)}};}});
+ try{
+  const aux={admissionClass:'auxiliary'};
+  assert.equal((await f.c.interest(scoped({...aux,stopIds:[S,T]}))).status,400);
+  assert.equal((await f.c.interest(scoped({...aux,cacheOnly:true}))).status,400);
+  assert.equal((await f.c.interest(scoped(aux))).status,429);assert.equal(classes.length,0);
+  f.block({auxiliary:{limit:50,count:0,remaining:50}});
+  assert.equal((await f.c.interest(scoped(aux))).status,202);
+  await f.c.interest(scoped());await f.c.drain();assert.deepEqual(classes,[undefined]);
+  await f.c.interest(scoped({...aux,stopIds:[T]}));await f.c.drain();assert.deepEqual(classes,[undefined,'auxiliary']);
+ }finally{f.c.stop();}
+});
+
+
+test('newer failed refresh supersedes old empty proof, survives retry guard pruning and retains ordinary positive rows',async()=>{
+ let t=clock,fail=false,calls=0;
+ const f=fixture({negativeMs:1000,fetchEstimates:async stop=>{
+  calls++;if(fail)throw Error('offline');
+  return{data:stop===T?[{iIdParada:T,iIdLineaTrayecto:VA,iIdExpedicionOPR:'real',bReal:true,dtHora:iso(t+300000)}]:[],meta:{cache:'refreshed',receivedAt:iso(t)}};
+ }});
+ try{
+  await f.c.interest(scoped({stopIds:[S,T]}));await f.c.drain();assert.equal(calls,2);
+  let r=await f.c.interest(scoped({cacheOnly:true,stopIds:[S,T]}));assert.deepEqual(r.body.observations.map(x=>x.status),['fetched_no_eta','fresh']);
+  t+=65000;f.advance(65000);fail=true;
+  await f.c.interest(scoped({stopIds:[S,T]}));await f.c.drain();assert.equal(calls,4);
+  const state=f.c.status();r=await f.c.interest(scoped({cacheOnly:true,stopIds:[S,T]}));
+  assert.deepEqual(r.body.observations.map(x=>x.status),['unavailable','fresh']);assert.equal(r.body.observations[0].reason,'source_error');assert.equal(r.body.predictions[0].receivedAt,iso(clock));assert.deepEqual(f.c.status(),state);
+  // Ordinary reads may re-materialize old receipt and prune retry guard, but
+  // never turn that superseded empty into a proof again.
+  t+=2000;f.advance(2000);f.block({blocked:true});await f.c.interest(scoped({stopIds:[S,T]}));
+  r=await f.c.interest(scoped({cacheOnly:true,stopIds:[S,T]}));assert.equal(r.body.observations[0].status,'unavailable');assert.equal(r.body.observations[0].reason,'source_error');assert.equal(calls,4);
+  f.block({});await f.c.interest(scoped({stopIds:[S,T]}));
+  r=await f.c.interest(scoped({cacheOnly:true,stopIds:[S,T]}));assert.equal(r.body.observations[0].status,'pending');
+  await f.c.drain();assert.equal(calls,6);
+  r=await f.c.interest(scoped({cacheOnly:true,stopIds:[S,T]}));assert.equal(r.body.observations[0].status,'unavailable');assert.equal(r.body.predictions[0].receivedAt,iso(clock));
+  // Only a genuinely newer successful receipt restores empty proof.
+  t+=2000;f.advance(2000);fail=false;await f.c.interest(scoped());await f.c.drain();
+  r=await f.c.interest(scoped({cacheOnly:true}));assert.equal(r.body.observations[0].status,'fetched_no_eta');assert.equal(r.body.observations[0].receivedAt,iso(t));
+ }finally{f.c.stop();}
+});
+
+test('linked feeds are cache-only empty FULL_DATASET in disabled and shadow, token protected',async()=>{
+ const {default:gtfs}=await import('gtfs-realtime-bindings');
+ for(const mode of ['disabled','shadow']){const f=fixture({linkMode:mode,token:'private'});try{
+  let status,headers,body;const res={writeHead:(s,h)=>{status=s;headers=h;},end:b=>{body=b;}};const respond=(s,b)=>{status=s;body=b;};
+  await f.c.serveLinked({method:'GET',headers:{}},res,'trip-updates',respond);assert.equal(status,401);
+  for(const kind of ['trip-updates','vehicle-positions']){
+   await f.c.serveLinked({method:'GET',headers:{authorization:'Bearer private'}},res,kind,respond);
+   assert.equal(status,200);assert.equal(headers['X-Linked-Mode'],mode);assert.equal(headers['X-Generation-Id'],'g');
+   const msg=gtfs.transit_realtime.FeedMessage.decode(body);assert.equal(msg.header.incrementality,0);assert.equal(msg.entity.length,0);
+  }
+  assert.deepEqual(f.counts(),{stops:0,gps:0});
+ }finally{f.c.stop();}}
 });
