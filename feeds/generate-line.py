@@ -28,6 +28,7 @@ import static_checkpoint as checkpoints
 import static_date_work as date_work
 import static_edf as edf
 import night_topology as night
+from gtfs_static import FEED_INFO, FEED_INFO_HEADER, feed_info_row
 from collections import Counter
 
 ROOT = Path(__file__).resolve().parent
@@ -387,7 +388,7 @@ def assemble_static(stage, dates, geometry, stop_lookup, route_lookup):
     This is the former generation-local assembly verbatim; caller still owns
     complete date validation, the manifest and atomic publication pointer.
     """
-    all_tables = {}
+    all_tables, dates = {}, list(dates)
     for date in dates:
         snapshot = json.loads((stage / (date + '.json')).read_text(encoding='utf8'))
         details = snapshot['trips']
@@ -411,6 +412,7 @@ def assemble_static(stage, dates, geometry, stop_lookup, route_lookup):
                         all_tables[name].extend(row for row in rows[1:] if tuple(row) not in existing)
     if not all_tables:
         raise ValueError('No trips available in requested range')
+    contents = {}
     with zipfile.ZipFile(stage / 'gtfs-static.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
         for name, rows in all_tables.items():
             fields, data = list(rows[0]), rows[1:]
@@ -424,7 +426,11 @@ def assemble_static(stage, dates, geometry, stop_lookup, route_lookup):
             output = io.StringIO(newline='')
             writer = csv.writer(output, lineterminator='\n')
             writer.writerows([fields, *data])
-            archive.writestr(name, output.getvalue())
+            contents[name] = output.getvalue()
+            archive.writestr(name, contents[name])
+        output = io.StringIO(newline='')
+        csv.writer(output, lineterminator='\n').writerows([FEED_INFO_HEADER, feed_info_row(min(dates), max(dates), contents)])
+        archive.writestr(FEED_INFO, output.getvalue())
 
 
 def date_work_policy():
