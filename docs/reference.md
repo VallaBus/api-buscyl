@@ -81,6 +81,8 @@ Las rutas admiten el prefijo `/v1`. Las consultas siguientes utilizan GET; las r
 
 Un agregado verificado que cubre el día actual permanece utilizable aunque falle una actualización. Cuando caduca, `/v1/ready` devuelve 503; el ZIP se conserva como histórico e incluye `X-Aggregate-Status: expired`, `X-Aggregate-Date-From/To` y `X-Generation-Id`. Los consumidores deben comprobar estado y cobertura antes de importar. Una generación corrupta o ausente no se sirve. Véase [disponibilidad operativa](operational-availability.md).
 
+Los ZIP incluyen `ETag`. Guárdelo y envíelo en `If-None-Match`: si no hay una versión nueva, la respuesta es 304 sin contenido. `CORS_ALLOW_ORIGIN` permite llamar a la API desde un navegador en los sitios indicados, separados por comas (`*` para cualquiera); vacío por defecto. CORS no es un control de acceso.
+
 El RT agregado usa snapshots materializados y no dispara consultas al origen por cada lectura HTTP. Por defecto se activa el modo bajo demanda con una selección válida; las lecturas agregadas solo consumen la caché y no provocan nuevas consultas. Una respuesta vacía no demuestra ausencia de servicio. Una asociación incierta se descarta; las posiciones sin asociación no identifican un viaje. Los feeds no disponibles devuelven 503. Existe una extensión JSON opcional de predicciones independientes que **no forma parte de GTFS Realtime**. Consulte [tiempo real](realtime.md) para contratos, límites y modos.
 
 ## Desarrollo

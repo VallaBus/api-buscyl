@@ -13,6 +13,7 @@ import { features, selection } from './feeds/features.mjs';
 import { createOriginBudget } from './feeds/origin-budget.mjs';
 import { createLineFeed } from './feeds/line-feed.mjs';
 import { serveAggregateStatic, createAggregateVerifier, aggregateSummary, configuredIds } from './feeds/aggregate-serve.mjs';
+import { createCors, matchesEtag } from './feeds/http-caching.mjs';
 import { createAggregateRT, publishedInputs } from './feeds/aggregate-rt.mjs';
 import { serveStopMetadata } from './feeds/stop-metadata.mjs';
 
@@ -191,6 +192,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
   pendingLineFeeds.set(key,pending);
   try{return await pending;}finally{if(pendingLineFeeds.get(key)===pending)pendingLineFeeds.delete(key);}
  }
+ const answerCors=createCors(process.env.CORS_ALLOW_ORIGIN||'');
  const aggregateRT = enabled.rt && enabled.selected && enabled.rtMode==='periodic' ? createAggregateRT({
   getPublishedInputs:()=>publishedInputs(lineDataDir,verifier), getLineFeed, now,
   vpIntervalMs:numeric('LINE_AGGREGATE_VP_INTERVAL_MS',60000), tuIntervalMs:numeric('LINE_AGGREGATE_TU_INTERVAL_MS',30000),
@@ -214,6 +216,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
   let u;try{u=new URL(req.url,'http://localhost');}catch{return respond(400,{error:'invalid_url'});}
   if (u.pathname.startsWith('/v1/')) u.pathname = u.pathname.slice(3);
   const compatible = new Map([['topology/lines','static'],['topology/routes','static'],['topology/stops','static'],['topology/routestops','static'],['topology/version','static'],['cartography/operators','static'],['cartography/provinces','static'],['cartography/municipalities','static'],['cartography/coordinates','static'],['cartography/routeCoordinates','static'],['timetable/routes','schedule'],['timetable/trips','schedule'],['timetable/theoreticalarrivaltimes','schedule'],['estimations','realtime'],['time/zeroTime','static'],['vehiclestatus/vehiclepositions','realtime'],['incident','realtime']]);
+  if(answerCors(req,res))return;
   const prefix='/mobileappgatewayserviceapi/api/';
   if(u.pathname.startsWith(prefix)){
    const path=u.pathname.slice(prefix.length), kind=compatible.get(path); if(!kind)return respond(404,{error:'not_found'});
@@ -303,7 +306,11 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
     if (match[2] !== 'gtfs-static.zip') return feed.serve(req, res, match[2]);
     const file = path.join(directory, 'gtfs-static.zip');
     const info = await stat(file);
-    res.writeHead(200, {'content-type':'application/zip','content-length':info.size,'cache-control':'no-store'});
+    // Published generations are immutable, so directory and file identify the bytes.
+    const etag = `"${path.basename(directory)}-${info.size}-${Math.trunc(info.mtimeMs)}"`;
+    const headers = {etag,'cache-control':'no-cache'};
+    if (matchesEtag(req.headers['if-none-match'], etag)) { res.writeHead(304, headers); return res.end(); }
+    res.writeHead(200, {...headers,'content-type':'application/zip','content-length':info.size});
     const stream = createReadStream(file);
     stream.on('error', () => res.destroy());
     res.on('close', () => stream.destroy());
