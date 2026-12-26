@@ -22,6 +22,7 @@ import {
   aggregateSummary,
   configuredIds,
 } from './feeds/aggregate-serve.mjs';
+import { createJsonResponder } from './feeds/json-response.mjs';
 import { createCors, matchesEtag } from './feeds/http-caching.mjs';
 import { createAggregateRT, publishedInputs } from './feeds/aggregate-rt.mjs';
 import { serveStopMetadata } from './feeds/stop-metadata.mjs';
@@ -529,6 +530,7 @@ export function createService({
       if (pendingLineFeeds.get(key) === pending) pendingLineFeeds.delete(key);
     }
   }
+  const respondData = createJsonResponder();
   const answerCors = createCors(process.env.CORS_ALLOW_ORIGIN || '');
   const aggregateRT =
     enabled.rt && enabled.selected && enabled.rtMode === 'periodic'
@@ -634,7 +636,7 @@ export function createService({
       );
       res.setHeader('X-Cache-Status', result.meta.cache);
       res.setHeader('X-Received-At', result.meta.receivedAt);
-      return respond(200, result.data);
+      return await respondData(req, res, result.data);
     } catch (e) {
       if (respondOriginLimit(e, res, respond)) return;
       if (e.status === 429 && e.retryAfter) res.setHeader('Retry-After', e.retryAfter);
@@ -880,7 +882,7 @@ export function createService({
         },
         { rememberMissing: true },
       );
-      return respond(200, result);
+      return await respondData(req, res, result.data, result.meta);
     } catch (e) {
       if (e.message.startsWith('Invalid ')) return respond(400, { error: e.message });
       if (e.code === 'client_rate_limited') {

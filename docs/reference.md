@@ -83,6 +83,8 @@ Un agregado verificado que cubre el día actual permanece utilizable aunque fall
 
 Los ZIP incluyen `ETag`. Guárdelo y envíelo en `If-None-Match`: si no hay una versión nueva, la respuesta es 304 sin contenido. `CORS_ALLOW_ORIGIN` permite llamar a la API desde un navegador en los sitios indicados, separados por comas (`*` para cualquiera); vacío por defecto. CORS no es un control de acceso.
 
+Las respuestas JSON de datos del origen a partir de 16 KB se envían comprimidas a los clientes que lo indican con `Accept-Encoding: gzip`; por ejemplo, `/v1/routeStops` pasa de unos 10 MB a 1 MB. Con `curl`, use `--compressed`.
+
 El RT agregado usa snapshots materializados y no dispara consultas al origen por cada lectura HTTP. Por defecto se activa el modo bajo demanda con una selección válida; las lecturas agregadas solo consumen la caché y no provocan nuevas consultas. Una respuesta vacía no demuestra ausencia de servicio. Una asociación incierta se descarta; las posiciones sin asociación no identifican un viaje. Los feeds no disponibles devuelven 503. Existe una extensión JSON opcional de predicciones independientes que **no forma parte de GTFS Realtime**. Consulte [tiempo real](realtime.md) para contratos, límites y modos.
 
 ## Desarrollo
