@@ -4,7 +4,7 @@
 Reads retained official operator catalogue, copies unchanged raw snapshots, and
 rebuilds the normal aggregate. Never downloads data or writes the input seed.
 """
-import argparse,csv,datetime as dt,hashlib,io,json,os,re,shutil,subprocess,sys,tempfile,uuid,zipfile
+import argparse,csv,datetime as dt,hashlib,io,json,re,shutil,subprocess,sys,uuid,zipfile
 from pathlib import Path
 from exportar import agency_name
 from gtfs_static import build_generation

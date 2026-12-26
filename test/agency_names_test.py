@@ -1,4 +1,4 @@
-import csv,importlib.util,io,json,sys,tempfile,unittest,zipfile
+import csv,importlib.util,io,sys,tempfile,unittest,zipfile
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'feeds'))

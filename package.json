@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "start": "node src.js",
+    "lint": "eslint .",
+    "lint:python": "ruff check feeds test",
     "test": "node --test && python3 -m unittest discover -s test -p \"*_test.py\""
   },
   "engines": {
@@ -14,5 +16,10 @@
     "gtfs-realtime-bindings": "^3.0.0",
     "socks-proxy-agent": "^10.1.0"
   },
-  "license": "AGPL-3.0-only"
+  "license": "AGPL-3.0-only",
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1"
+  }
 }

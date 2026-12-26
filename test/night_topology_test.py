@@ -45,7 +45,7 @@ class NightTopologyTest(unittest.TestCase):
             self.assertEqual(list(night.state(directory,changed+2)['events']),[night.event_key(event)])
     def test_exact_same_trip_stop_sequence_change_and_geometry_epoch(self):
         import copy
-        from static_date_work_test import CONTEXT,LINE,NS,DAY,doc
+        from static_date_work_test import CONTEXT,LINE,DAY,doc
         prior=(ROUTE,((0,'a'),(1,'b')),NOW);known={'a':{},'b':{},'c':{}}
         same=[{'iOrden':0,'iIdParada':'a'},{'iOrden':1,'iIdParada':'b'}]
         moved=[{'iOrden':0,'iIdParada':'a'},{'iOrden':1,'iIdParada':'c'}]
@@ -116,7 +116,7 @@ class NightTopologyTest(unittest.TestCase):
             night.resolve_completed(t,'namespace',old,later);self.assertEqual(night.state(directory,later)['events'],current)
             night.resolve_completed(t,'namespace',current,later);self.assertEqual(night.state(directory,later)['events'],{})
     def test_global_stop_floor_still_blocks_other_selected_line_and_shared_lock(self):
-        import fcntl,copy
+        import fcntl
         from static_date_work_test import CONTEXT,LINE,NS,DAY,doc
         event={'lineId':'unselected-line','date':str(DAY),'route':'unselected-route','kind':'arrival','tripId':'trip','signature':cp.digest(['a','b'])}
         with tempfile.TemporaryDirectory() as t:

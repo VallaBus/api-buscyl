@@ -1,249 +1,88 @@
-# Static journey reuse and origin budget
+# Reutilización de viajes estáticos y presupuesto del origen
 
-## Static policy
+## Política estática
 
-`LINE_STATIC_MODE=exact` remains the exact control. The existing `incremental`
-mode retains its rolling list checks and same-date reuse. Cross-date reuse is
-opt-in through `LINE_CROSS_DATE_REUSE_ENABLED=true` and applies only to
-`incremental`. Template mode remains separate.
+`LINE_STATIC_MODE=exact` sigue siendo el control exacto. El modo `incremental` mantiene la comprobación rotatoria de listas y la reutilización dentro de la misma fecha. La reutilización entre fechas es opcional, se activa con `LINE_CROSS_DATE_REUSE_ENABLED=true` y solo se aplica a `incremental`. El modo de plantillas es independiente.
 
-Cross-date reuse requires two independently observed service dates with
-matching official journey identity, variant, template, UTC duration, local
-clock interpretation and topology. The topology fingerprint includes variant
-metadata, route-stop metadata, stop metadata and geometry. Missing or
-unrecognized route-stop metadata disables reuse for the affected variant.
-The official target trip list must have been checked during the pass or be
-explicitly admissible by physical receipt age.
-A cached list is admissible only when its physical receipt age is within
-`LINE_CROSS_DATE_LIST_CACHE_MAX_AGE_SECONDS`, which defaults to zero.
-`cache:fresh` describes TTL membership and never renews the receipt.
+La reutilización entre fechas exige dos fechas de servicio observadas de forma independiente en las que coincidan la identidad oficial del viaje, la variante, la plantilla, la duración en UTC, la interpretación de la hora local y la topología. La huella de topología incluye los metadatos de la variante, de sus paradas y de las paradas en general, y la geometría. Si faltan los metadatos de paradas de la variante o no se reconocen, la reutilización se desactiva para ella. La lista oficial de viajes de la fecha de destino debe haberse comprobado durante la pasada o ser admisible expresamente por la antigüedad de su recepción física. Una lista en caché solo es admisible si esa antigüedad no supera `LINE_CROSS_DATE_LIST_CACHE_MAX_AGE_SECONDS`, cero por defecto. `cache:fresh` indica que sigue dentro del TTL y nunca renueva la recepción.
 
-`LINE_CROSS_DATE_MAX_AGE_SECONDS` defaults to 604800. Exact observations
-retain their original receipt times. Derived arrivals never train the index
-or enter the same-date exact seed. The manifest contains the source identity,
-source dates, receipt times, scheduled audit day, derived references and
-metrics. Cross-date admission is restricted to the next
-`LINE_CROSS_DATE_MAX_LEAD_DAYS` days after the service start (default 2).
-This limits the cost of checking distant lists on the following pass.
-Service-day boundaries, ambiguous local times and offset transitions
-fall back to exact retrieval. A due audit requires a new physical receipt
-within the pass. A cached response from before the pass cannot satisfy it.
-If new evidence is unavailable, the generation fails.
+`LINE_CROSS_DATE_MAX_AGE_SECONDS` limita la antigüedad de la evidencia y `LINE_CROSS_DATE_MAX_LEAD_DAYS`, los días posteriores al inicio del servicio en los que se admite la reutilización; esto acota el coste de comprobar listas lejanas en la pasada siguiente. Las tres variables deben configurarse expresamente: si falta alguna, la reutilización entre fechas queda desactivada.
 
-A disagreement quarantines the identity and topology fingerprint in the
-line's durable quarantine file. Previously derived rows for that key are
-retrieved exactly before validation and publication. Failed repairs retain
-the prior generation. Quarantine survives a failed generation and restart.
-Reset it only through an explicit operator review with the service stopped,
-preserving the evidence and recording the reason. A changed fingerprint
-creates a separate key.
+Las observaciones exactas conservan su hora de recepción original. Las llegadas derivadas nunca alimentan el índice ni la semilla exacta de la misma fecha. El manifiesto contiene la identidad de origen, las fechas de origen, las horas de recepción, el día de auditoría previsto, las referencias derivadas y las métricas. En los límites del día de servicio, las horas locales ambiguas y los cambios de offset se recurre a la consulta exacta. Una auditoría pendiente exige una recepción física nueva durante la pasada; no basta una respuesta en caché anterior. Si no hay evidencia nueva, la generación falla.
 
-Rolling list checks can detect a distant timetable change only at the next
-scheduled list refresh. Exact audits cover observed keys and provide no
-contractual guarantee of future immutability. Full validation remains required
-before switching the aggregate.
+Una discrepancia pone en cuarentena la identidad y la huella de topología en el archivo persistente de cuarentena de la línea. Las filas derivadas antes con esa clave se consultan de forma exacta antes de validar y publicar. Si la reparación falla, se conserva la generación anterior. La cuarentena sobrevive a una generación fallida y a un reinicio. Solo debe restablecerse tras una revisión expresa del operador, con el servicio detenido, conservando la evidencia y anotando el motivo. Una huella distinta crea una clave aparte.
 
-## Origin budget
+La comprobación rotatoria de listas solo detecta un cambio lejano de horario en el siguiente refresco programado. Las auditorías exactas cubren las claves observadas y no garantizan que los horarios no cambien en el futuro. Antes de cambiar el agregado sigue siendo obligatoria la validación completa.
 
-Review these four variables before permitting origin traffic. Finite conservative defaults apply when omitted.
+## Presupuesto del origen
+
+Revise estas cuatro variables antes de permitir tráfico hacia el origen. Si se omiten, se aplican valores finitos y conservadores.
 
 - `ORIGIN_DAILY_MAX_REQUESTS`
 - `ORIGIN_STATIC_DAILY_MAX_REQUESTS`
 - `ORIGIN_REALTIME_DAILY_MAX_REQUESTS`
 - `ORIGIN_MIN_INTERVAL_MS`
 
-Conservative defaults are 5,000 combined, 3,000 static and 2,000 realtime requests per Madrid day (not a provider quota), one request per second and concurrency 1. Explicit zero restricts the corresponding budget; omitted or empty variables use defaults. The static class includes timetable requests. Realtime includes
-positions, estimations and incidents. Classification uses the endpoint.
-Static traffic cannot consume the unused realtime allocation. The combined
-cap and both class caps apply. Cache hits and coalesced requests consume no
-additional reservation. Failed transport attempts do consume one.
+Los valores por defecto son 5.000 consultas en total, 3.000 estáticas y 2.000 de tiempo real por día de Madrid (no es una cuota del proveedor), una consulta por segundo y concurrencia 1. Un cero explícito restringe el presupuesto correspondiente; una variable omitida o vacía usa el valor por defecto. La clase estática incluye las consultas de horarios; la de tiempo real, las posiciones, las estimaciones y las incidencias. La clasificación depende del endpoint. El tráfico estático no puede gastar lo que sobre del presupuesto de tiempo real. Se aplican a la vez el límite total y los de cada clase. Los aciertos de caché y las solicitudes agrupadas no consumen reservas adicionales; los intentos de transporte fallidos sí consumen una.
 
-`ORIGIN_MAX_CONCURRENT` defaults to 1 and is bounded at 16.
-`ORIGIN_FAILURE_THRESHOLD` defaults to 3 and
-`ORIGIN_FAILURE_BACKOFF_MS` defaults to 30000. These are circuit settings,
-not production daily quotas. The ledger lives in `LINE_DATA_DIR` on a
-persistent POSIX volume supporting flock, atomic rename and fsync. A kernel
-lock permits one origin authority for that volume. Additional authorities,
-a corrupt ledger or unavailable storage fail closed. Keep the ledger across
-restarts. The Python lock helper is released by EOF on process exit.
+`ORIGIN_MAX_CONCURRENT` vale 1 por defecto, con un máximo de 16. `ORIGIN_FAILURE_THRESHOLD` vale 3 y `ORIGIN_FAILURE_BACKOFF_MS`, 30000. Son ajustes del cortacircuitos, no cuotas diarias de producción. El registro se guarda en `LINE_DATA_DIR`, en un volumen POSIX persistente con soporte para flock, renombrado atómico y fsync. Un bloqueo del kernel permite una sola autoridad de origen por volumen. Una segunda autoridad, un registro corrupto o un almacenamiento no disponible fallan de forma cerrada. Conserve el registro entre reinicios. El proceso auxiliar de Python que mantiene el bloqueo lo libera por EOF al terminar el servicio.
 
-Reservations are persisted before transport invocation. A crash does not
-refund them. Days roll over at midnight in Europe/Madrid, including DST
-changes. A local exhaustion response is HTTP 503 with
-`X-Origin-Budget: exhausted` and `X-Origin-Reset`. The scheduler stops
-until reset, including under force. Transport circuit cooldown is also
-local HTTP 503. Origin 429 honors Retry-After and persists a shared cooldown.
-Origin 401 or 403 blocks subsequent transport until operator review.
-An authorized proxy is optional; when configured there is no fallback to direct access after failure.
+Las reservas se guardan antes de iniciar el transporte, y una caída no las devuelve. El día cambia a medianoche en Europe/Madrid, también con los cambios de hora. Cuando se agota el presupuesto local, la respuesta es HTTP 503 con `X-Origin-Budget: exhausted` y `X-Origin-Reset`. El planificador se detiene hasta el reinicio de cuota, incluso con `--force`. La pausa del cortacircuitos también es un 503 local. Un 429 del origen respeta `Retry-After` y guarda una pausa compartida. Un 401 o 403 del origen bloquea el transporte posterior hasta que lo revise el operador. El proxy autorizado es opcional; si está configurado, no se recurre al acceso directo cuando falla.
 
-The status endpoint exposes the reference day, counts, limits, remaining
-capacity and cooldown. An unconfigured or unavailable authority is reported
-as such. After resolving an access block or invalid configuration, stop the
-service, review the ledger and scheduler block marker, and clear only the
-block state under operator control. Preserve the day's counters and ledger
-lock file. Never delete the ledger to retry a quota.
+El endpoint de estado muestra el día de referencia, los recuentos, los límites, la capacidad restante y la pausa. Si la autoridad no está configurada o no está disponible, se indica así. Una vez resuelto un bloqueo de acceso o una configuración no válida, detenga el servicio, revise el registro y la marca de bloqueo del planificador, y borre solo el estado de bloqueo, bajo control del operador. Conserve los contadores del día y el archivo de bloqueo del registro. No borre nunca el registro para reintentar una cuota.
 
-## Offline verification
+## Verificación sin conexión
 
-Run the test suite with Node 24 and Python 3 with zoneinfo on Linux AMD64 with networking disabled. Validate any experimental optimization against an independently obtained, authorized exact schedule reference. Compare complete GTFS row multisets and headers, including duplicate counts. Use the same input lists, receipt ages and cache TTL policies in both control and candidate tests. A reduction in simulated origin attempts is not a measurement of live traffic or runtime. Keep cross-date reuse disabled unless the comparison establishes correctness and sustained benefit.
+Ejecute las pruebas con Node 24 y Python 3 con zoneinfo en Linux AMD64, con la red desactivada. Valide cualquier optimización experimental contra una referencia de horarios exacta, autorizada y obtenida de forma independiente. Compare las filas y cabeceras completas de los GTFS, incluido el número de duplicados. Use las mismas listas de entrada, antigüedades de recepción y políticas de TTL en la prueba de control y en la candidata. Una reducción de consultas simuladas al origen no mide el tráfico ni el tiempo de ejecución reales. Mantenga desactivada la reutilización entre fechas salvo que la comparación demuestre que es correcta y aporta un beneficio sostenido.
 
-Archive source snapshots and logs outside this repository.
+Guarde las capturas del origen y los registros fuera de este repositorio.
 
-## Experimental exact checkpoint staging (disabled by default)
+## Puntos de control exactos (experimental, desactivado por defecto)
 
-`LINE_STATIC_CHECKPOINT_ENABLED=true` is an experimental, opt-in addition to
-`LINE_STATIC_MODE=incremental`; it cannot be combined with cross-date or template
-inference, and requires positive list/arrival receipt TTLs. It stores individual
-validated, exact list and arrival responses with their original actual source
-receipt in a per-line `.exact-checkpoints-v1` directory. Arrival identities
-include the entire official trip record, service date, operator/line/geometry
-fingerprint; used-stop metadata and exact trip/calendar/order/time semantics are independently checked (with official route-stop sequence when already available; no extra source request for that optimization). A forced daily/rolling
-refresh may only reuse a checkpoint from the same Madrid day. Records with
-missing, stale, future or invalid evidence are not reused. Storage is bounded per line and across the local spool (512 MiB/100,000 committed records)
-and the exact requested date horizon plus previous service day is retained. A conflicting
-spool lock, context churn, corrupt cache, or full cache only reduces reuse; it does not
-prevent a valid normal generation. Alternative upstream configurations must set a distinct
-nonsecret `LINE_STATIC_SOURCE_NAMESPACE` whenever switching their source (the local service
-URL alone does not identify the upstream); no credentials in checkpoint keys.
-Checkpoint data itself is never published: the existing complete validated
-GTFS generation and atomic pointer remain the publication authority. A budget
-exhaustion or failed generation does not remove previously accepted checkpoint
-receipts. The origin ledger still controls every actual request; restart does not
-reset its counts.
+`LINE_STATIC_CHECKPOINT_ENABLED=true` es un complemento experimental y opcional de `LINE_STATIC_MODE=incremental`. No puede combinarse con la reutilización entre fechas ni con plantillas, y exige TTL positivos para las recepciones de listas y llegadas. Guarda cada respuesta exacta y validada de listas y llegadas, con su recepción original, en un directorio `.exact-checkpoints-v1` por línea.
 
-This flag currently reduces repeated work after interruptions; it does not
-implement a global deadline-driven refresh queue or change the full-day/all-line
-aggregate gate. It is not a recommendation to enable an unattended static
-scheduler under a small daily cap. Physical limits, current-day exact refresh,
-rolling receipt TTL and all publication validation remain in force. Do not enable
-in production without a separate workload/coverage validation and authorization.
+La identidad de las llegadas incluye el registro oficial completo del viaje, la fecha de servicio y la huella de operador, línea y geometría. Se comprueban de forma independiente los metadatos de las paradas usadas y la coherencia exacta de viaje, calendario, orden y hora; si ya está disponible, también la secuencia oficial de paradas de la variante, sin consultas adicionales. Un refresco obligatorio diario o rotatorio solo puede reutilizar un punto de control del mismo día de Madrid. No se reutilizan registros con evidencia ausente, caducada, futura o no válida.
 
-### Experimental dated work and local assembly (not an unattended scheduler)
+El almacenamiento está acotado por línea y en el conjunto local (512 MiB y 100.000 registros confirmados), y conserva el horizonte exacto de fechas solicitado más el día de servicio anterior. Un bloqueo en conflicto, cambios de contexto, una caché corrupta o una caché llena solo reducen la reutilización; no impiden una generación normal válida. Si cambia de origen, defina un `LINE_STATIC_SOURCE_NAMESPACE` distinto y no secreto, porque la URL del servicio local no identifica por sí sola el origen; no incluya credenciales en esa clave.
 
-With all three explicit `LINE_STATIC_DATE_WORK_ENABLED=true`,
-`LINE_STATIC_CHECKPOINT_ENABLED=true`, `LINE_STATIC_MODE=incremental`, and
-cross-date inference off, `generate-line.py --collect-date YYYY-MM-DD` collects
-one date relative to the unchanged `--start-date` and `--days` horizon. It writes
-only private, checksum-protected complete dated work and a matching topology
-context, with exact list/detail receipt timestamps; it does not switch the line
-pointer. The existing seven-day exact receipt policy and mandatory near/current
-refreshes are retained. The source namespace must be distinct when using an
-alternate source, and the local source service/cache must be restarted on change.
-Dated work never reuses prior published receipts without an exact matching
-`dateWork.sourceNamespace`; unscoped legacy data is not re-labelled as proof.
-Source topology disk cache is separately namespaced. This may require exact
-bootstrap work; the previous published generation remains intact. Dated work has a separate bounded spool (512 MiB/20,000
-committed documents, 16 MiB per document); a context switch invalidates old
-staged dates, not the last-known-good published generation.
+Los puntos de control nunca se publican: la autoridad de publicación sigue siendo la generación GTFS completa y validada, con su puntero atómico. Agotar el presupuesto o fallar una generación no elimina las recepciones ya aceptadas. El registro del origen sigue controlando cada consulta real, y un reinicio no pone sus recuentos a cero.
 
-`generate-line.py --assemble-dates` with the same exact horizon and source
-namespace operates entirely on local staged documents, even when the local HTTP
-source is unavailable. It rejects missing/corrupt/stale/mismatched receipts,
-changed context or inconsistent stop metadata, and a shorter existing horizon.
-It retains the prior service day when staged exact trips cross midnight; if
-existing published coverage proves prior-day overnight service but matching
-staged evidence is missing, it refuses rather than drop it. Every requested
-date must be complete (including explicitly fetched empty service days), and
-all GTFS tables are validated before the durable atomic pointer switch. An
-unchanged valid input digest and ZIP hash is idempotent. No origin request is
-made by assembly, including on failure. This is not yet a global EDF scheduler
-or proof that all selected lines can refresh under a particular rate/window.
-Do not enable unattended production updates until the separate global
-rate-limited coordinator has been implemented and verified.
+Esta opción reduce hoy el trabajo repetido tras una interrupción. No implementa una cola global de refrescos por plazos ni cambia la condición de que el agregado exija el día completo y todas las líneas. No es una recomendación para dejar un planificador estático desatendido con un límite diario pequeño. Siguen vigentes los límites físicos, el refresco exacto del día actual, el TTL rotatorio de las recepciones y todas las validaciones de publicación. No la active en producción sin validar aparte la carga y la cobertura, y sin autorización.
 
-### Experimental common-cohort EDF coordination (not enabled)
+### Trabajo por fechas y ensamblado local (experimental; no es un planificador desatendido)
 
-`LINE_STATIC_EDF_ENABLED=true` is a separate opt-in from dated work. The
-experimental coordinator is `python3 feeds/static-deadline-scheduler.py`
-(`--once` executes one eligible pass). It refuses to dispatch without a local
-shared rate authority explicitly enabling the static lane; When explicitly enabled, it replaces the old line scheduler;
-the default scheduler remains unchanged. Use exact local HTTP (`LINE_SOURCE_URL`), no redirects
-or proxy at this local hop. The origin transport retains its external proxy
-setting if applicable. Runtime stage files and the journal are not data feeds.
+Con `LINE_STATIC_DATE_WORK_ENABLED=true`, `LINE_STATIC_CHECKPOINT_ENABLED=true` y `LINE_STATIC_MODE=incremental` definidos expresamente, y sin reutilización entre fechas, `generate-line.py --collect-date YYYY-MM-DD` recopila una fecha respecto al horizonte de `--start-date` y `--days`, que no cambia. Solo escribe trabajo por fecha privado, completo y protegido por suma de verificación, junto con su contexto de topología y las horas exactas de recepción de listas y detalles; no cambia el puntero de la línea.
 
-The coordinator freezes the full configured common Madrid-day interval, reads
-true receipts, prioritizes near service then confirmed-change/expiry work, and
-never marks a date complete from a successful process exit alone. Optional
-extra route/date promotion is capped durably per Madrid day and topology.
-Incomplete, stale, inconsistent, unexportable (entirely empty line), or missing
-prior-day overnight evidence keeps the previous aggregate. No invented service,
-no silently shortened aggregate. Final local assembly validates each complete
-line and compares exact receipt digests/ZIP SHA; it rechecks the full cohort
-immediately before the atomic aggregate pointer update. A previous aggregate
-with identical validated input cohort is not assembled again.
+Se mantienen la política de recepciones exactas de siete días y los refrescos obligatorios de las fechas actuales y próximas. Con un origen alternativo, el espacio de nombres debe ser distinto, y el servicio local y su caché deben reiniciarse al cambiarlo. El trabajo por fechas no reutiliza recepciones ya publicadas si `dateWork.sourceNamespace` no coincide exactamente; los datos anteriores sin ámbito no se reetiquetan como prueba. La caché de topología en disco también se separa por espacio de nombres. Puede requerir trabajo exacto inicial; mientras tanto, la generación publicada no se toca. El trabajo por fechas tiene su propio almacenamiento acotado (512 MiB, 20.000 documentos confirmados y 16 MiB por documento). Un cambio de contexto invalida las fechas preparadas, no la última generación publicada válida.
 
-A local static admission denial is distinct from an actual supplier 429. The
-worker waits only within the explicitly authorized window and otherwise defers
-without writing a provider cooldown; actual supplier rate limits/blocks retain
-the existing shared authority behavior. The opt-in shared rate authority uses the same durable minute/hour buckets;
-static lane keeps a reserve of two tokens in both and never queues behind
-normal/auxiliary transport. Physical static attempts are telemetry, not a
-separate daily quota. There is no independent bucket. In Compose, set an opaque
-stable `LINE_STATIC_SOURCE_NAMESPACE` explicitly (even for default origin, since
-Compose injects `ORIGIN_URL`). Keep all flags off until the complete experiment
-has been validated.
+`generate-line.py --assemble-dates`, con el mismo horizonte exacto y el mismo espacio de nombres, trabaja solo con documentos locales, aunque la fuente HTTP local no esté disponible. Rechaza recepciones ausentes, corruptas, caducadas o que no coincidan, cambios de contexto, metadatos de paradas incoherentes y un horizonte más corto que el existente. Conserva el día de servicio anterior cuando los viajes exactos preparados cruzan la medianoche; si la cobertura publicada demuestra que hubo servicio nocturno el día anterior y falta su evidencia, se niega a continuar en lugar de descartarlo.
 
-The experiment requires a fixed explicit local catalogue; dynamic `LINE_SELECTION`
-resolution remains on the existing scheduler. With `LINE_AGGREGATE_ENABLED=false`,
-EDF still waits for the full selected common cohort before local per-line
-assembly, does not create/update an aggregate, and does not fetch municipality
-metadata. This differs from the legacy scheduler's independent line refresh.
-With aggregate metadata enabled, its verified composite bulk receipts are
-prepared through the same local rate authority (cache-only outside the static
-window). A sidecar is generated and verified against the new immutable ZIP SHA
-before pointer promotion; incomplete metadata keeps the prior aggregate and
-its labels. An all-empty far edge across multiple selected lines in a rolling
-window is treated as unproven horizon, not invented future service.
+Todas las fechas solicitadas deben estar completas, incluidos los días sin servicio consultados expresamente, y se validan todas las tablas GTFS antes del cambio atómico y persistente del puntero. Repetir la operación con el mismo resumen de entrada y el mismo hash del ZIP no tiene efecto. El ensamblado no consulta el origen, tampoco si falla. Esto no es todavía un planificador EDF global ni demuestra que todas las líneas seleccionadas puedan refrescarse con una tasa o ventana dadas. No active actualizaciones desatendidas en producción hasta que se haya implementado y verificado el coordinador global con límite de tasa.
 
-Optional `LINE_STATIC_EDF_TOPOLOGY_NIGHT_CACHE_ENABLED=true` uses exact
-namespace-bound topology/geometry receipts for up to six hours within the same
-Madrid service day, instead of the default one hour. Geometry-only changes may
-be detected the next cache epoch, not immediately. The optional municipality
-sidecar always uses independent original ≤1h bulk receipt proof and cache-only
-reads outside the authorized window. Verified source contradictions persist by
-route and exact service date/trip across midnight: affected schedule receipts
-and topology must be genuinely newer, old staged documents cannot promote;
-other dated documents are requeued only if new actual used-stop/route/geometry
-evidence differs. No timestamp rejuvenation, no direct origin bypass, no
-periodic extra requests. Disabling the optional mode with outstanding
-contradictions retains the previous aggregate until the guard is resolved.
+### Coordinación EDF con cohorte común (experimental, no activada)
 
-### Optional adaptive Madrid schedule (off by default)
+`LINE_STATIC_EDF_ENABLED=true` es una opción distinta del trabajo por fechas. El coordinador experimental es `python3 feeds/static-deadline-scheduler.py` (`--once` ejecuta una sola pasada). No envía trabajo si no hay una autoridad local de tasa compartida con el carril estático activado expresamente. Cuando se activa, sustituye al planificador de líneas anterior; el planificador predeterminado no cambia. Use HTTP local exacto (`LINE_SOURCE_URL`), sin redirecciones ni proxy en ese tramo local. El transporte hacia el origen conserva, si procede, su proxy externo. Los archivos de trabajo y el diario de ejecución no son feeds de datos.
 
-Set `LINE_STATIC_EDF_ADAPTIVE_ENABLED=true` only with the explicit fixed
-selected catalogue, exact incremental EDF, complete 31-day aggregate, and
-shared rate authority configured `ORIGIN_STATIC_RATE_START_HOUR=0` and
-`ORIGIN_STATIC_RATE_END_HOUR=10`. Both scheduler and physical authority
-require the exact matching `LINE_STATIC_EDF_ADAPTIVE_POLICY_IDENTITY` (compute
-with `python3 feeds/static-deadline-scheduler.py --policy-identity` using the
-same fixed catalogue, source namespace and options; this command makes no
-source calls). Selection, source namespace, exact policy or metadata changes
-require operator review, never a hidden automatic bootstrap reset. Optional
-`LINE_STATIC_EDF_ADAPTIVE_NOT_BEFORE=YYYY-MM-DD` prevents earlier source work.
+El coordinador fija el intervalo común completo de días de Madrid, lee recepciones reales, prioriza el servicio próximo y después los cambios confirmados y los vencimientos, y nunca da una fecha por completa solo porque un proceso haya terminado bien. La promoción opcional de más variantes y fechas tiene un límite persistente por día de Madrid y topología. Si falta evidencia nocturna del día anterior, o si la evidencia está incompleta, caducada, es incoherente o no exportable (una línea completamente vacía), se conserva el agregado anterior. No se inventa servicio ni se acorta el agregado sin avisar.
 
-Bootstrap operates 00:00–10:00 until a complete verified 31-day aggregate
-and enabled metadata sidecar have committed. A durable identity-bound witness
-prevents restart/Madrid rollover from granting a new bootstrap; if the pointer
-committed just before interrupted state write, the exact identity-bound
-current aggregate can be adopted after verifying SHA, line set, horizon and
-metadata. No legacy/unscoped receipt or partial success is accepted.
+El ensamblado local final valida cada línea completa y compara los resúmenes exactos de las recepciones y el SHA del ZIP; vuelve a comprobar la cohorte completa justo antes de actualizar el puntero atómico del agregado. Si la cohorte validada de entrada es idéntica a la del agregado anterior, no se ensambla de nuevo.
 
-After bootstrap, the ordinary window is 00:00–06:00. Only actual eligible
-dated work or mandatory metadata for a ready cohort permits extension to
-08:00. Missing evidence with no eligible job, provider block/cooldown, or
-completed cohort does not grant another permit. A separately authorized
-`LINE_STATIC_EDF_RECOVERY_DATE=YYYY-MM-DD` permits exact recovery work 08:00–10:00
-on that single Madrid date; absent by default. No automatic 10:00 recovery.
+Una denegación local de admisión estática es distinta de un 429 real del proveedor. El proceso solo espera dentro de la ventana autorizada expresamente; en otro caso aplaza el trabajo sin anotar una pausa del proveedor. Los límites y bloqueos reales del proveedor conservan el comportamiento de la autoridad compartida. Esta autoridad opcional usa los mismos depósitos persistentes por minuto y por hora; el carril estático reserva dos tokens en ambos y nunca espera por detrás del transporte normal o auxiliar. Los intentos estáticos físicos son telemetría, no una cuota diaria aparte, y no hay un depósito independiente. En Compose, defina expresamente un `LINE_STATIC_SOURCE_NAMESPACE` opaco y estable, también con el origen predeterminado, porque Compose siempre define `ORIGIN_URL`. Mantenga desactivadas todas las opciones hasta validar el experimento completo.
 
-The scheduler writes a short checksummed local lease only while an exact
-worker/required metadata operation runs, renews it with a bounded heartbeat,
-and closes it afterwards. The existing physical origin authority independently
-checks configured identity, proof state, Madrid day, phase/end, lease age,
-provider cooldown, shared minute/hour tokens and minimum gap immediately
-before actual static dispatch. Missing/corrupt/expired permits deny local
-admission, not provider cooldown. No added rate bucket, daily quota or
-separate proxy. Normal RT and auxiliary remain higher priority. Actual
-requests cannot start after the authorized hard cutoff; a reserved attempt
-interrupted at the cutoff is not refunded. Local exact assembly/validation
-can finish without origin traffic; the prior valid aggregate and SHA-bound
-metadata stay available until a complete replacement is verified.
+El experimento requiere un catálogo local fijo y explícito; la resolución dinámica de `LINE_SELECTION` sigue en el planificador existente. Con `LINE_AGGREGATE_ENABLED=false`, EDF también espera a la cohorte común completa antes de ensamblar cada línea, no crea ni actualiza un agregado y no consulta los metadatos de municipios. Esto difiere del refresco independiente por línea del planificador anterior. Con los metadatos del agregado activados, sus recepciones verificadas se preparan con la misma autoridad local de tasa (solo caché fuera de la ventana estática). El archivo complementario se genera y se verifica con el SHA del nuevo ZIP inmutable antes de promover el puntero; si los metadatos están incompletos, se conservan el agregado anterior y sus etiquetas. Cuando el extremo lejano de una ventana móvil está vacío en varias líneas seleccionadas, se trata como horizonte no demostrado y no se inventa servicio futuro.
+
+`LINE_STATIC_EDF_TOPOLOGY_NIGHT_CACHE_ENABLED=true`, opcional, usa recepciones exactas de topología y geometría, vinculadas al espacio de nombres, durante un máximo de seis horas dentro del mismo día de servicio de Madrid, en lugar de una hora. Los cambios que solo afecten a la geometría pueden detectarse en el siguiente periodo de caché y no de inmediato. El archivo opcional de municipios siempre usa recepciones propias de una hora como máximo y lecturas solo de caché fuera de la ventana autorizada.
+
+Las contradicciones verificadas del origen se conservan por variante, fecha exacta de servicio y viaje, también al cruzar la medianoche: las recepciones de horario y topología afectadas deben ser realmente más recientes, y los documentos antiguos no pueden promoverse. Otros documentos con fecha solo vuelven a la cola si cambia la evidencia real de paradas usadas, variante o geometría. No se rejuvenecen horas de recepción, no se accede directamente al origen y no se añaden consultas periódicas. Si se desactiva este modo con contradicciones pendientes, se conserva el agregado anterior hasta que se resuelvan.
+
+### Horario adaptativo de Madrid (opcional, desactivado por defecto)
+
+Defina `LINE_STATIC_EDF_ADAPTIVE_ENABLED=true` solo con un catálogo fijo y explícito, EDF incremental exacto, un agregado completo de 31 días y la autoridad de tasa compartida con `ORIGIN_STATIC_RATE_START_HOUR=0` y `ORIGIN_STATIC_RATE_END_HOUR=10`. Tanto el planificador como la autoridad física exigen que `LINE_STATIC_EDF_ADAPTIVE_POLICY_IDENTITY` coincida exactamente. Calcúlela con `python3 feeds/static-deadline-scheduler.py --policy-identity`, con el mismo catálogo, espacio de nombres y opciones; ese comando no consulta el origen. Los cambios de selección, espacio de nombres, política o metadatos requieren la revisión del operador; nunca reinician en silencio el arranque inicial. `LINE_STATIC_EDF_ADAPTIVE_NOT_BEFORE=YYYY-MM-DD`, opcional, impide consultar el origen antes de esa fecha.
+
+El arranque inicial trabaja de 00:00 a 10:00 hasta que se confirman un agregado completo y verificado de 31 días y, si está activado, el archivo de metadatos. Un testigo persistente vinculado a la identidad evita que un reinicio o un cambio de día en Madrid concedan otro arranque. Si el puntero se confirmó justo antes de interrumpirse la escritura del estado, puede adoptarse el agregado actual con esa identidad exacta, tras verificar el SHA, las líneas, el horizonte y los metadatos. No se aceptan recepciones antiguas o sin ámbito, ni éxitos parciales.
+
+Después del arranque, la ventana ordinaria es de 00:00 a 06:00. Solo se amplía hasta las 08:00 si hay trabajo por fechas realmente elegible o metadatos obligatorios para una cohorte lista. La falta de evidencia sin trabajo elegible, un bloqueo o pausa del proveedor o una cohorte terminada no conceden otro permiso. `LINE_STATIC_EDF_RECOVERY_DATE=YYYY-MM-DD`, autorizada por separado, permite trabajo exacto de recuperación de 08:00 a 10:00 en esa única fecha de Madrid; no está definida por defecto. No hay recuperación automática hasta las 10:00.
+
+El planificador escribe un permiso local breve, con suma de verificación, solo mientras se ejecuta un proceso exacto o una operación obligatoria de metadatos; lo renueva periódicamente de forma acotada y lo cierra al terminar. Antes de cada envío estático real, la autoridad física comprueba de forma independiente la identidad configurada, el estado de la prueba, el día de Madrid, la fase y su final, la antigüedad del permiso, la pausa del proveedor, los tokens compartidos por minuto y hora y el intervalo mínimo. Un permiso ausente, corrupto o caducado deniega la admisión local, pero no crea una pausa del proveedor. No se añade otro depósito, cuota diaria ni proxy.
+
+El tiempo real normal y el auxiliar conservan mayor prioridad. No puede iniciarse ninguna consulta después de la hora límite autorizada, y una reserva interrumpida en ese momento no se devuelve. El ensamblado y la validación locales pueden terminar sin tráfico hacia el origen; el agregado válido anterior y los metadatos vinculados a su SHA siguen disponibles hasta que se verifique un sustituto completo.

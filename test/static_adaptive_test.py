@@ -9,7 +9,6 @@ from unittest.mock import patch
 import os
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'feeds'))
 import static_adaptive as adapt
-import static_edf as edf
 import static_checkpoint as cp
 from aggregate_test import fixture,A
 from gtfs_static import build_generation
@@ -84,6 +83,6 @@ class AdaptiveTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'prior activation'):adapt.Adaptive(t,ROWS,NS,31,POLICY,False,lambda:at(2))
     def test_existing_state_without_init_never_admits(self):
         with tempfile.TemporaryDirectory() as t,self.env():
-            p=adapt.Adaptive(t,ROWS,NS,31,POLICY,False,lambda:at(1));(Path(t)/'.static-adaptive-initialized.json').unlink()
+            adapt.Adaptive(t,ROWS,NS,31,POLICY,False,lambda:at(1));(Path(t)/'.static-adaptive-initialized.json').unlink()
             with self.assertRaisesRegex(ValueError,'initialization witness missing'):adapt.Adaptive(t,ROWS,NS,31,POLICY,False,lambda:at(2))
 if __name__=='__main__':unittest.main()

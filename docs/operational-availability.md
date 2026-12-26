@@ -11,3 +11,15 @@ Las cuotas ORIGIN_DAILY_MAX_REQUESTS, ORIGIN_STATIC_DAILY_MAX_REQUESTS, ORIGIN_R
 AGGREGATE_MAX_ZIP_BYTES limita la memoria de cada ZIP antes de abrirlo para lectura completa. El valor predeterminado es 268435456 bytes (256 MiB), con máximo de 1 GiB. Un valor vacío o inválido rechaza el agregado. Se conserva una copia verificada en memoria y pueden coexistir hasta dos verificaciones; dimensionar memoria para esos picos.
 
 Compose usa init para recoger procesos huérfanos. El planificador y sus descendientes se ejecutan en un grupo POSIX. Tras una caída se termina el grupo y se espera su desaparición antes de reiniciar. Si no se puede confirmar el cierre, el supervisor queda bloqueado. En ejecución directa en contenedor usar un init que recoja procesos huérfanos.
+
+## Desbloquear el acceso al origen
+
+Un 401 o 403 del origen bloquea todas las consultas, también tras reiniciar (`accessBlocked: true` en /v1/gtfs/status). Antes de desbloquear, compruebe la causa y que el acceso sigue autorizado. Después, con el servicio detenido:
+
+```sh
+docker compose stop transit
+docker compose run --rm transit node feeds/unblock-origin.mjs
+docker compose start transit
+```
+
+El comando conserva las consultas ya gastadas y se niega a actuar si el servicio sigue en marcha. No borre el ledger para desbloquear.
