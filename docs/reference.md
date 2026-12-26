@@ -30,9 +30,10 @@ Sin selección no se ejecutan trabajadores ni agregados. Las consultas directas 
 
 - `ORIGIN_URL`: URL base del origen compatible. El acceso predeterminado es directo por HTTPS; `OUTBOUND_PROXY_URL` selecciona opcionalmente un proxy SOCKS5 autorizado. No hay fallback directo si el proxy falla ni reintentos para eludir un 401/403/429. La validación TLS se mantiene activa.
 - `ORIGIN_DAILY_MAX_REQUESTS`, `ORIGIN_STATIC_DAILY_MAX_REQUESTS`, `ORIGIN_REALTIME_DAILY_MAX_REQUESTS`, `ORIGIN_MIN_INTERVAL_MS`: límites por defecto de 5.000 consultas totales, 3.000 estáticas, 2.000 dinámicas por día y un segundo entre peticiones. Son valores conservadores del cliente, no cuotas oficiales; ajústelos según el acceso autorizado. Vacío aplica valores predeterminados; cero limita el presupuesto correspondiente. `ORIGIN_MAX_CONCURRENT=1` es un punto de partida conservador. El modo opcional `ORIGIN_LIMIT_MODE=rate` sustituye el corte diario de realtime por una tasa sostenida configurable; véase [rate mode](realtime.md#optional-sustained-rate-limiter-no-daily-cutoff).
-- `STATIC_TTL_MS`, `SCHEDULE_TTL_MS`, `REALTIME_TTL_MS`, `STALE_MAX_MS`, `CACHE_MAX_ENTRIES` y `ORIGIN_TIMEOUT_MS`: límites de caché y transporte. Una respuesta anterior se identifica como `stale`, nunca como nueva.
+- `STATIC_TTL_MS`, `SCHEDULE_TTL_MS`, `REALTIME_TTL_MS`, `STALE_MAX_MS`, `CACHE_MAX_ENTRIES` y `ORIGIN_TIMEOUT_MS`: límites de caché y transporte. Una respuesta anterior se identifica como `stale`, nunca como nueva. `NEGATIVE_TTL_MS` (30 s por defecto, 0 lo desactiva) conserva un 404 del origen para no repetir la consulta.
+- `CLIENT_MISS_LIMIT_PER_MINUTE`: máximo opcional, por cliente y minuto, de consultas que no están en caché; al superarlo se responde 429 `client_rate_limited`. Cero (predeterminado) lo desactiva. Detrás de un proxy inverso todas las peticiones comparten dirección: indique en `CLIENT_ADDRESS_HEADER` la cabecera que el proxy **sobrescribe** con la dirección del cliente. No la configure si los clientes pueden acceder sin pasar por el proxy, porque podrían falsificarla. Las peticiones locales sin esa cabecera, como las del planificador, no se limitan. No sustituye al control de acceso ni se aplica a `/v1/realtime/interest`, que tiene su propio límite.
 
-No incluya claves, direcciones privadas, contraseñas ni datos de cuentas en el repositorio. La limitación 429 activa una pausa compartida; 401/403 bloquean las consultas hasta revisión del operador. El presupuesto se mantiene a través de reinicios y se reinicia al cambiar el día en Europe/Madrid.
+No incluya claves, direcciones privadas, contraseñas ni datos de cuentas en el repositorio. La limitación 429 activa una pausa compartida; 401/403 bloquean las consultas hasta [revisión del operador](operational-availability.md#desbloquear-el-acceso-al-origen). El presupuesto se mantiene a través de reinicios y se reinicia al cambiar el día en Europe/Madrid.
 
 ### Selección de líneas y exportación
 
@@ -74,7 +75,7 @@ Las rutas admiten el prefijo `/v1`. Las consultas siguientes utilizan GET; las r
 | `/v1/gtfs/aggregate/trip-updates`, `…/vehicle-positions` | GTFS Realtime agregado, opcional |
 | `/v1/gtfs/aggregate/stop-predictions` | Extensión JSON opcional, predicciones independientes sin identificar un viaje; no es GTFS-RT ni garantiza cobertura |
 
-`date` usa YYYY-MM-DD. La interfaz compatible bajo `/mobileappgatewayserviceapi/api/` conserva los cuerpos del origen y añade `X-Cache-Status` y `X-Received-At`. Expone las rutas de topología, cartografía, horarios, estimaciones, posiciones e incidencias compatibles; posiciones e incidencias usan POST JSON de consulta.
+`date` usa YYYY-MM-DD. La interfaz compatible bajo `/mobileappgatewayserviceapi/api/` conserva los cuerpos del origen y añade `X-Cache-Status` y `X-Received-At`. Expone las rutas de topología, cartografía, horarios, estimaciones, posiciones e incidencias compatibles; posiciones e incidencias usan POST JSON de consulta. En las rutas con equivalente en `/v1` solo se tienen en cuenta los parámetros de la tabla; los demás se ignoran.
 
 ### Disponibilidad y tiempo real
 

@@ -28,6 +28,8 @@ const specs = {
   estimations: ['estimations', ['routePointAppId'], 'realtime'],
 };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Parameters each known origin route accepts; the compatible API drops the rest.
+const routeParameters = new Map(Object.values(specs).map(([route, names]) => [route, names]));
 const numeric = (name, fallback) => { const v=process.env[name]; if(v===undefined)return fallback; if(!/^\d+$/.test(v) || !Number.isSafeInteger(Number(v))) throw Error(`Invalid ${name}`); return Number(v); };
 // Keep the complete body within the same ledger reservation; never follow
 // redirects (every origin attempt must be separately budgeted).
@@ -69,32 +71,50 @@ export function proxyFetch(proxyUrl) {
   request.on('error',reject); if(options.body) request.write(options.body); request.end();
  });
 }
-export function createService({getWorkerStatus=()=>({enabled:features().updates,state:'not_started',running:false}),verifiedLinks, baseUrl=process.env.ORIGIN_URL || 'https://jcylits.gmv.com/mobileappgatewayserviceapi/api/', fetchFn=process.env.OUTBOUND_PROXY_URL ? proxyFetch(process.env.OUTBOUND_PROXY_URL) : directFetch, timeout=numeric('ORIGIN_TIMEOUT_MS',10000), ttl={static:numeric('STATIC_TTL_MS',3600000),schedule:numeric('SCHEDULE_TTL_MS',300000),realtime:numeric('REALTIME_TTL_MS',15000)}, staleMs=numeric('STALE_MAX_MS',60000), vehicleRetentionMs=numeric('VEHICLE_RETENTION_MS',90000), maxEntries=numeric('CACHE_MAX_ENTRIES',500), now=()=>Date.now(), readLineManifest=readFile, readSnapshotFile=readFile, originBudget=createOriginBudget({directory:process.env.LINE_DATA_DIR || fileURLToPath(new URL('./data/lines/',import.meta.url))})}={}) {
+export function createService({getWorkerStatus=()=>({enabled:features().updates,state:'not_started',running:false}),verifiedLinks, baseUrl=process.env.ORIGIN_URL || 'https://jcylits.gmv.com/mobileappgatewayserviceapi/api/', fetchFn=process.env.OUTBOUND_PROXY_URL ? proxyFetch(process.env.OUTBOUND_PROXY_URL) : directFetch, timeout=numeric('ORIGIN_TIMEOUT_MS',10000), ttl={static:numeric('STATIC_TTL_MS',3600000),schedule:numeric('SCHEDULE_TTL_MS',300000),realtime:numeric('REALTIME_TTL_MS',15000)}, staleMs=numeric('STALE_MAX_MS',60000), vehicleRetentionMs=numeric('VEHICLE_RETENTION_MS',90000), maxEntries=numeric('CACHE_MAX_ENTRIES',500), negativeTtlMs=numeric('NEGATIVE_TTL_MS',30000), clientMissLimit=numeric('CLIENT_MISS_LIMIT_PER_MINUTE',0), clientAddressHeader=(process.env.CLIENT_ADDRESS_HEADER||'').toLowerCase(), now=()=>Date.now(), readLineManifest=readFile, readSnapshotFile=readFile, originBudget=createOriginBudget({directory:process.env.LINE_DATA_DIR || fileURLToPath(new URL('./data/lines/',import.meta.url))})}={}) {
  const enabled=features();
- const entries=new Map(), inflight=new Map(), vehicles=new Map();
+ const entries=new Map(), inflight=new Map(), vehicles=new Map(), missing=new Map();
+ // Optional per-client limit on requests that would reach the origin. Cached
+ // reads are never counted. Loopback without a proxy header is the scheduler.
+ const clientMisses=new Map();let missWindow=-1;
+ function admitMiss(req) {
+  if(!clientMissLimit)return;
+  const forwarded=clientAddressHeader?String(req.headers[clientAddressHeader]||'').split(',').at(-1).trim():'';
+  const client=forwarded||req.socket.remoteAddress||'unknown';
+  if(!forwarded&&['127.0.0.1','::1','::ffff:127.0.0.1'].includes(client))return;
+  const t=now(),window=Math.floor(t/60000);
+  if(window!==missWindow){missWindow=window;clientMisses.clear();}
+  const count=clientMisses.get(client)||0;
+  if(count>=clientMissLimit)throw Object.assign(Error('client_rate_limited'),{status:429,code:'client_rate_limited',retryAfter:String(Math.max(1,Math.ceil(((window+1)*60000-t)/1000)))});
+  clientMisses.delete(client);clientMisses.set(client,count+1);
+  if(clientMisses.size>10000)clientMisses.delete(clientMisses.keys().next().value);
+ }
  async function originFetch(url, options, admissionClass) {
   let response;try{response=await originBudget.fetch(url,options,fetchFn,admissionClass);}catch(error){throw markTransientOrigin(error,classifyTransportFailure(error,options?.signal));}
   const data = response.status === 429 ? {} : response.ok ? await response.json() : await response.json().catch(() => ({}));
   return {ok:response.ok, status:response.status, headers:response.headers, json:async()=>data};
  }
 
- async function cached(key, kind, load) {
-  const t=now(), old=entries.get(key); if(old && t-old.at<ttl[kind]) return {data:old.data,meta:{source:'origin',receivedAt:new Date(old.at).toISOString(),cache:'fresh'}};
+ // rememberMissing keeps an origin 404 for a single resource, so repeating the
+ // request does not spend budget. Never use it for batches shared by several IDs.
+ async function cached(key, kind, load, {rememberMissing=false}={}) {
+  const absent=missing.get(key);if(absent){if(now()<absent.until)throw absent.error;missing.delete(key);}
+  const t=now(), old=entries.get(key); if(old && t-old.at<ttl[kind]) {entries.delete(key);entries.set(key,old);/* keep recently used entries longest */ return {data:old.data,meta:{source:'origin',receivedAt:new Date(old.at).toISOString(),cache:'fresh'}};}
   if(!inflight.has(key)) {
-   const pending=(async()=>{try {const data=await load(); const at=now(); entries.delete(key); entries.set(key,{data,at}); while(entries.size>maxEntries) entries.delete(entries.keys().next().value); return {data,meta:{source:'origin',receivedAt:new Date(at).toISOString(),cache:'refreshed'}};} catch(err) {const prev=entries.get(key); if(!err.status && prev && now()-prev.at<=ttl[kind]+staleMs){const meta={source:'origin',receivedAt:new Date(prev.at).toISOString(),cache:'stale',warning:'origin_unavailable'};const transient=transientOriginKind(err);if(transient)Object.defineProperty(meta,'transientFailure',{value:transient});return {data:prev.data,meta};} throw err;}})();
+   const pending=(async()=>{try {const data=await load(); const at=now(); entries.delete(key); entries.set(key,{data,at}); while(entries.size>maxEntries) entries.delete(entries.keys().next().value); return {data,meta:{source:'origin',receivedAt:new Date(at).toISOString(),cache:'refreshed'}};} catch(err) {if(rememberMissing&&err.status===404&&negativeTtlMs>0){missing.set(key,{error:err,until:now()+negativeTtlMs});while(missing.size>maxEntries)missing.delete(missing.keys().next().value);}const prev=entries.get(key); if(!err.status && prev && now()-prev.at<=ttl[kind]+staleMs){const meta={source:'origin',receivedAt:new Date(prev.at).toISOString(),cache:'stale',warning:'origin_unavailable'};const transient=transientOriginKind(err);if(transient)Object.defineProperty(meta,'transientFailure',{value:transient});return {data:prev.data,meta};} throw err;}})();
    inflight.set(key,pending); pending.finally(()=>inflight.delete(key)).catch(()=>{});
   } return inflight.get(key);
  }
  // Cache positions per route while batching misses into one origin request.
- async function positionsFor(routes, deadline) {
+ async function positionsFor(routes, deadline, admit) {
   const ids = [...new Set(routes)].sort(), t = now();
-  const missing = ids.filter(id => {
+  const pendingIds = ids.filter(id => {
    const key = 'position-route:' + id, entry = entries.get(key);
    return !inflight.has(key) && (!entry || t - entry.at >= ttl.realtime);
   });
   let batch;
   const results = await Promise.all(ids.map(id => cached('position-route:' + id, 'realtime', async () => {
-   batch ??= upstream('vehiclestatus/vehiclepositions', {}, missing.length ? missing : ids,deadline);
+   if (!batch) { admit?.(); batch = upstream('vehiclestatus/vehiclepositions', {}, pendingIds.length ? pendingIds : ids,deadline); }
    const data = await batch;
    if (!data || typeof data !== 'object' || Array.isArray(data) ||
        (data[id] !== undefined && !Array.isArray(data[id]))) throw Error('Invalid origin response');
@@ -189,9 +209,9 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    maxQueue:numeric('LINE_RT_DEMAND_MAX_QUEUE',128),requestRate:numeric('LINE_RT_DEMAND_REQUESTS_PER_MINUTE',120),linkMode:process.env.LINE_DEMAND_LINK_MODE||'disabled'
  }) : null;
  const rtService=aggregateRT??demandRT;
- const server = http.createServer(async(req,res)=>{
+ const handle = async(req,res)=>{
   const respond=(code,data)=>{res.writeHead(code,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify(data));};
-  const u=new URL(req.url,'http://localhost');
+  let u;try{u=new URL(req.url,'http://localhost');}catch{return respond(400,{error:'invalid_url'});}
   if (u.pathname.startsWith('/v1/')) u.pathname = u.pathname.slice(3);
   const compatible = new Map([['topology/lines','static'],['topology/routes','static'],['topology/stops','static'],['topology/routestops','static'],['topology/version','static'],['cartography/operators','static'],['cartography/provinces','static'],['cartography/municipalities','static'],['cartography/coordinates','static'],['cartography/routeCoordinates','static'],['timetable/routes','schedule'],['timetable/trips','schedule'],['timetable/theoreticalarrivaltimes','schedule'],['estimations','realtime'],['time/zeroTime','static'],['vehiclestatus/vehiclepositions','realtime'],['incident','realtime']]);
   const prefix='/mobileappgatewayserviceapi/api/';
@@ -199,9 +219,11 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    const path=u.pathname.slice(prefix.length), kind=compatible.get(path); if(!kind)return respond(404,{error:'not_found'});
    const expected=['incident','vehiclestatus/vehiclepositions'].includes(path)?'POST':'GET'; if(req.method!==expected)return respond(405,{error:'method_not_allowed'});
    if(u.search.length>4096)return respond(400,{error:'query_too_large'});
+   const accepted=routeParameters.get(path);
+   if(accepted){const kept=new URLSearchParams();for(const name of accepted){const value=u.searchParams.get(name);if(value!==null)kept.set(name,value);}u.search=kept.toString();}
    let body=''; try {for await(const chunk of req){body+=chunk;if(Buffer.byteLength(body)>65536)return respond(413,{error:'body_too_large'});} if(expected==='POST') JSON.parse(body); } catch{return respond(400,{error:'invalid_json'});}
    const key=path==='estimations'&&expected==='GET'&&[...u.searchParams].length===1&&uuid.test(u.searchParams.get('routePointAppId')||'')?'estimations:'+u.searchParams.get('routePointAppId'):JSON.stringify([expected,path,u.search,body]);
-   try {const result=await cached(key,kind,async()=>{const url=new URL(path,baseUrl.endsWith('/')?baseUrl:baseUrl+'/');url.search=u.search;const response=await originFetch(url,{method:expected,headers:expected==='POST'?{'content-type':'application/json'}:{},body:expected==='POST'?body:undefined,signal:AbortSignal.timeout(timeout)});const data=await response.json();if(!response.ok){const err=Error('origin_http_error');err.status=response.status;err.data=data;err.retryAfter=response.headers?.get?.('retry-after');throw err;}return data;});res.setHeader('X-Cache-Status',result.meta.cache);res.setHeader('X-Received-At',result.meta.receivedAt);return respond(200,result.data);} catch(e){if(e.status===429&&e.code?.startsWith('origin_static_')){res.setHeader('X-Origin-Admission','static_wait');if(e.retryAfter)res.setHeader('Retry-After',e.retryAfter);return respond(429,{error:e.code,retryAt:e.resetAt});}if(e.code==='origin_circuit_open'){res.setHeader('X-Origin-Budget','cooldown');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code});}if(e.status===429&&e.retryAfter)res.setHeader('Retry-After',e.retryAfter);if(e.code?.startsWith('origin_') && e.status===503 && e.code!=='origin_budget_exhausted' && e.code!=='origin_access_blocked'){res.setHeader('X-Origin-Budget','unavailable');return respond(503,{error:e.code});}if(e.code==='origin_access_blocked'){return respond(403,{error:e.code});}if(e.code==='origin_budget_exhausted'){res.setHeader('X-Origin-Budget','exhausted');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code,resetAt:e.resetAt});}if(e.status)return respond(e.status,e.data || {error:e.code || e.message,...(e.code==='origin_rate_limited'&&e.resetAt?{retryAt:e.resetAt}:{})});return respond(502,{error:'origin_unavailable'});}
+   try {const result=await cached(key,kind,async()=>{admitMiss(req);const url=new URL(path,baseUrl.endsWith('/')?baseUrl:baseUrl+'/');url.search=u.search;const response=await originFetch(url,{method:expected,headers:expected==='POST'?{'content-type':'application/json'}:{},body:expected==='POST'?body:undefined,signal:AbortSignal.timeout(timeout)});const data=await response.json();if(!response.ok){const err=Error('origin_http_error');err.status=response.status;err.data=data;err.retryAfter=response.headers?.get?.('retry-after');throw err;}return data;},{rememberMissing:true});res.setHeader('X-Cache-Status',result.meta.cache);res.setHeader('X-Received-At',result.meta.receivedAt);return respond(200,result.data);} catch(e){if(e.status===429&&e.code?.startsWith('origin_static_')){res.setHeader('X-Origin-Admission','static_wait');if(e.retryAfter)res.setHeader('Retry-After',e.retryAfter);return respond(429,{error:e.code,retryAt:e.resetAt});}if(e.code==='origin_circuit_open'){res.setHeader('X-Origin-Budget','cooldown');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code});}if(e.status===429&&e.retryAfter)res.setHeader('Retry-After',e.retryAfter);if(e.code?.startsWith('origin_') && e.status===503 && e.code!=='origin_budget_exhausted' && e.code!=='origin_access_blocked'){res.setHeader('X-Origin-Budget','unavailable');return respond(503,{error:e.code});}if(e.code==='origin_access_blocked'){return respond(403,{error:e.code});}if(e.code==='origin_budget_exhausted'){res.setHeader('X-Origin-Budget','exhausted');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code,resetAt:e.resetAt});}if(e.status)return respond(e.status,e.data || {error:e.code || e.message,...(e.code==='origin_rate_limited'&&e.resetAt?{retryAt:e.resetAt}:{})});return respond(502,{error:'origin_unavailable'});}
   }
   // Preserve the generic line-feed URL used by existing clients.
   if (u.pathname.startsWith('/experimental/lines/')) u.pathname = u.pathname.replace('/experimental/lines/', '/gtfs/lines/');
@@ -290,7 +312,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
   }
   if(req.method!=='GET')return respond(405,{error:'method_not_allowed'}); if(u.pathname==='/health')return respond(200,{status:'ok',version:API_VERSION});
   const name=u.pathname.split('/').filter(Boolean).join('/');
-  try {if(name==='positions') {const ids=(u.searchParams.get('routeIds')||'').split(',').filter(Boolean); if(ids.length===0||ids.length>50||ids.some(x=>!uuid.test(x)))return respond(400,{error:'Invalid routeIds'}); const sorted=[...new Set(ids)].sort(); const result=await positionsFor(sorted); const observedAt=Date.parse(result.meta.receivedAt), present=new Set();
+  try {if(name==='positions') {const ids=(u.searchParams.get('routeIds')||'').split(',').filter(Boolean); if(ids.length===0||ids.length>50||ids.some(x=>!uuid.test(x)))return respond(400,{error:'Invalid routeIds'}); const sorted=[...new Set(ids)].sort(); const result=await positionsFor(sorted,undefined,()=>admitMiss(req)); const observedAt=Date.parse(result.meta.receivedAt), present=new Set();
    if(!result.data || typeof result.data!=='object' || Array.isArray(result.data)) throw Error('Invalid origin response');
    for(const route of sorted) {const list=result.data[route]||[];if(!Array.isArray(list))throw Error('Invalid origin response');for(const vehicle of list){if(!vehicle || !vehicle.sCostado || !Number.isFinite(vehicle.dLat) || !Number.isFinite(vehicle.dLong))continue;const key=String(vehicle.sCostado);present.add(key);const old=vehicles.get(key);if(!old || observedAt>=old.lastSeen){vehicles.delete(key);vehicles.set(key,{route,vehicle,lastSeen:observedAt});}}}
    for(const [key,value] of vehicles)if(now()-value.lastSeen>vehicleRetentionMs)vehicles.delete(key);
@@ -298,8 +320,10 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    const selected={},observations={};for(const [key,value] of vehicles){if(!sorted.includes(value.route))continue;(selected[value.route]??=[]).push(value.vehicle);observations[key]={lastReceivedAt:new Date(value.lastSeen).toISOString(),confirmedInResponse:present.has(key)&&result.meta.cache!=='stale'};}
    return respond(200,{data:selected,meta:{...result.meta,positionMeasuredAt:null,coverage:'unknown',filter:'local',vehicles:observations}});}
    const checked=validate(name,u.searchParams); if(!checked)return respond(404,{error:'not_found'}); const {spec,p}=checked;
-   const result=await cached(name==='estimations'?'estimations:'+p.routePointAppId:name+':'+JSON.stringify(p),spec[2],()=>upstream(spec[0],p)); return respond(200,result);
-  } catch(e) {if(e.message.startsWith('Invalid '))return respond(400,{error:e.message}); console.error('Origin request failed:',e.message);
+   const result=await cached(name==='estimations'?'estimations:'+p.routePointAppId:name+':'+JSON.stringify(p),spec[2],()=>{admitMiss(req);return upstream(spec[0],p);},{rememberMissing:true}); return respond(200,result);
+  } catch(e) {if(e.message.startsWith('Invalid '))return respond(400,{error:e.message});
+   if(e.code==='client_rate_limited'){res.setHeader('Retry-After',e.retryAfter);return respond(429,{error:e.code});}
+   console.error('Origin request failed:',e.message);
    if (e.code==='origin_circuit_open') {res.setHeader('X-Origin-Budget','cooldown');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code});}
    if (e.code?.startsWith('origin_') && e.status===503 && e.code!=='origin_budget_exhausted' && e.code!=='origin_access_blocked') {res.setHeader('X-Origin-Budget','unavailable');return respond(503,{error:e.code});}
    if (e.code === 'origin_access_blocked') return respond(403,{error:e.code});
@@ -308,7 +332,13 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    if (e.status === 429 && e.code?.startsWith('origin_static_')) {res.setHeader('X-Origin-Admission','static_wait');if(e.retryAfter)res.setHeader('Retry-After',e.retryAfter);return respond(429,{error:e.code,retryAt:e.resetAt});}
    if (e.status === 429) { if (e.retryAfter) res.setHeader('Retry-After', e.retryAfter); return respond(429,{error:'origin_rate_limited',...(e.code==='origin_rate_limited'&&e.resetAt?{retryAt:e.resetAt}:{})}); }
    return respond(502,{error:'origin_unavailable'});}
- });
+ };
+ // An unexpected failure ends one request, never the process.
+ const server = http.createServer((req,res)=>{handle(req,res).catch(error=>{
+  console.error('Request failed:',error.message);
+  if(res.headersSent)return res.destroy();
+  res.writeHead(500,{'content-type':'application/json; charset=utf-8','cache-control':'no-store'});res.end(JSON.stringify({error:'internal_error'}));
+ });});
  server.on('listening',()=>{originBudget.start?.().catch(()=>{});});
  server.on('close',()=>originBudget.close());
  if (aggregateRT) { server.on('listening',()=>aggregateRT.start()); server.on('close',()=>aggregateRT.stop()); }

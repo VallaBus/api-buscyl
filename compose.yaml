@@ -106,6 +106,9 @@ services:
       REALTIME_TTL_MS: ${REALTIME_TTL_MS:-15000}
       STALE_MAX_MS: ${STALE_MAX_MS:-60000}
       CACHE_MAX_ENTRIES: ${CACHE_MAX_ENTRIES:-500}
+      NEGATIVE_TTL_MS: ${NEGATIVE_TTL_MS:-30000}
+      CLIENT_MISS_LIMIT_PER_MINUTE: ${CLIENT_MISS_LIMIT_PER_MINUTE:-0}
+      CLIENT_ADDRESS_HEADER: ${CLIENT_ADDRESS_HEADER:-}
     volumes:
       - ${LINE_DATA_MOUNT:-line-data}:/app/data/lines
       - ./config:/app/config:ro
