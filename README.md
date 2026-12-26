@@ -25,7 +25,7 @@ Puedes consultar la API directamente, sin configurar un proxy. Respeta las condi
 
 ### Antes de publicarla en Internet
 
-Por defecto la API solo es accesible desde el propio equipo (`BIND_ADDRESS=127.0.0.1`) y no pide autenticación. Cualquiera que pueda acceder a ella puede gastar el presupuesto diario de consultas al proveedor y dejar sin servicio al resto. Si la expone, hágalo detrás de un proxy inverso con control de acceso y límite de peticiones, y configure `LINE_RT_DEMAND_TOKEN` para proteger las solicitudes de tiempo real.
+Por defecto la API solo es accesible desde el propio equipo (`BIND_ADDRESS=127.0.0.1`) y no pide autenticación. Cualquiera que pueda acceder a ella puede gastar el presupuesto diario de consultas al proveedor y dejar sin servicio al resto. Si la expones, hazlo detrás de un proxy inverso con control de acceso y límite de peticiones, y configura `LINE_RT_DEMAND_TOKEN` para proteger las solicitudes de tiempo real.
 
 ### Seleccionar líneas para GTFS
 
