@@ -74,9 +74,11 @@ Las rutas admiten el prefijo `/v1`. Las consultas siguientes utilizan GET; las r
 | `/v1/gtfs/aggregate/trip-updates`, `…/vehicle-positions` | GTFS Realtime agregado, opcional |
 | `/v1/gtfs/aggregate/stop-predictions` | Extensión JSON opcional, predicciones independientes sin identificar un viaje; no es GTFS-RT ni garantiza cobertura |
 
-`date` usa YYYY-MM-DD. La interfaz compatible bajo `/mobileappgatewayserviceapi/api/` conserva los cuerpos del origen y añade `X-Cache-Status` y `X-Received-At`. Expone las rutas de topología, cartografía, horarios, estimaciones, posiciones e incidencias compatibles; posiciones e incidencias usan POST JSON de consulta.
+`date` usa YYYY-MM-DD; la interfaz compatible admite también una hora ISO 8601 y la reenvía tal cual. La interfaz compatible, bajo `/mobileappgatewayserviceapi/api/`, conserva los cuerpos del origen y añade `X-Cache-Status` y `X-Received-At`. Expone las rutas de topología, cartografía, horarios, estimaciones, posiciones e incidencias compatibles; posiciones e incidencias usan POST JSON de consulta. En las rutas con equivalente en `/v1` se exigen y validan los mismos parámetros, y los demás se ignoran.
 
 ### Disponibilidad y tiempo real
+
+El ZIP consolidado incluye `feed_info.txt`, con el editor y las fechas que cubre, tengan o no servicio. Los ZIP por línea no lo llevan. `feed_version` cambia cuando cambian los datos, incluidos los nombres de los operadores, o las fechas cubiertas. En una instalación propia, indique su editor con `GTFS_PUBLISHER_NAME`, `GTFS_PUBLISHER_URL` y `GTFS_CONTACT_URL` (URL completas); se aplican en la siguiente generación. Con una URL no válida no se publica un agregado nuevo: se conserva el anterior y el motivo figura en `/v1/gtfs/aggregate/status`. Los operadores figuran en `agency.txt`.
 
 Un agregado verificado que cubre el día actual permanece utilizable aunque falle una actualización. Cuando caduca, `/v1/ready` devuelve 503; el ZIP se conserva como histórico e incluye `X-Aggregate-Status: expired`, `X-Aggregate-Date-From/To` y `X-Generation-Id`. Los consumidores deben comprobar estado y cobertura antes de importar. Una generación corrupta o ausente no se sirve. Véase [disponibilidad operativa](operational-availability.md).
 
