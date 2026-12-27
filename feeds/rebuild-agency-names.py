@@ -97,7 +97,7 @@ def build(source,output,operators,validate=True):
                 if f.name not in ('gtfs-static.zip','manifest.json'):shutil.copy2(f,target/f.name)
             old_line_zip=prior/'gtfs-static.zip';new_line_zip=target/'gtfs-static.zip'
             rewrite_zip(old_line_zip,new_line_zip,names,oid);prove(old_line_zip,new_line_zip,names)
-            m['generationId']=gid;(target/'manifest.json').write_text(json.dumps(m,ensure_ascii=False,indent=2),encoding='utf-8')
+            m['generationId']=gid;m['zipSha256']=sha(new_line_zip);(target/'manifest.json').write_text(json.dumps(m,ensure_ascii=False,indent=2),encoding='utf-8')
             if validate:subprocess.run(['node',str(ROOT/'validate-line.mjs'),str(target)],check=True)
             (output/lid/'current').symlink_to(Path('generations')/gid)
             newlines[lid]=gid;archives[lid]=str(new_line_zip)

@@ -5,6 +5,7 @@ import {createHash} from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { features, selection } from './features.mjs';
+import { matchesEtag } from './http-caching.mjs';
 
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const gen=/^[0-9a-f]{20}$/, lineGen=/^(?:\d{8}T\d{6}Z-[0-9a-f]{8}|colors-\d{8})$/, sha=/^[0-9a-f]{64}$/;
@@ -137,9 +138,11 @@ export async function serveAggregateStatic(req,res,pathname,{lineDataDir,respond
   try{
     const v=await (verifier??createAggregateVerifier({lineDataDir})).current();
     if(pathname.endsWith('/status'))return respond(200,aggregateSummary(v));
-    res.writeHead(200,{'content-type':'application/zip','content-length':v.bytes.length,'cache-control':'no-store',
+    const etag=`"${v.manifest.sha256}"`,headers={etag,'cache-control':'no-cache',
       'X-Generation-Id':v.generationId,'X-Aggregate-Coverage':'complete','X-Aggregate-Status':v.status,
-      'X-Aggregate-Date-From':v.manifest.inputs.dateFrom,'X-Aggregate-Date-To':v.manifest.inputs.dateTo});
+      'X-Aggregate-Date-From':v.manifest.inputs.dateFrom,'X-Aggregate-Date-To':v.manifest.inputs.dateTo};
+    if(matchesEtag(req.headers?.['if-none-match'],etag)){res.writeHead(304,headers);return res.end();}
+    res.writeHead(200,{...headers,'content-type':'application/zip','content-length':v.bytes.length});
     res.end(v.bytes);
   }catch{return respond(503,{error:'aggregate_unavailable'});}
 }

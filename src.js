@@ -3,8 +3,8 @@ import http from 'node:http';
 import https from 'node:https';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { readFile, realpath, stat } from 'node:fs/promises';
-import { createReadStream, readFileSync } from 'node:fs';
+import { readFile, realpath } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createSchedulerSupervisor, schedulerProcessGroup } from './feeds/scheduler-supervisor.mjs';
@@ -13,6 +13,8 @@ import { features, selection } from './feeds/features.mjs';
 import { createOriginBudget } from './feeds/origin-budget.mjs';
 import { createLineFeed } from './feeds/line-feed.mjs';
 import { serveAggregateStatic, createAggregateVerifier, aggregateSummary, configuredIds } from './feeds/aggregate-serve.mjs';
+import { createCors } from './feeds/http-caching.mjs';
+import { createLineArchives } from './feeds/line-archive.mjs';
 import { createAggregateRT, publishedInputs } from './feeds/aggregate-rt.mjs';
 import { serveStopMetadata } from './feeds/stop-metadata.mjs';
 
@@ -169,11 +171,13 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    const feed = createLineFeed({ cached, upstream, positionsFor, now, inferenceMode, inferenceOptions, routes: manifest.routeIds, responseCacheMs: 15000, receptionTimestamp: false, verifiedLinks:links, minStops, minSpanSeconds:numeric('LINE_MATCH_MIN_SPAN_SECONDS',60), snapshotDir: directory, staticZip: path.join(directory, 'gtfs-static.zip'),
     readSourceFile:readSnapshotFile,maxAgeMs: numeric('LINE_REALTIME_MAX_AGE_MS', 90000), maxDelay: numeric('LINE_MAX_DELAY_SECONDS', 1200), margin: numeric('LINE_MATCH_MARGIN_SECONDS', 180), maxSpread: numeric('LINE_MAX_SPREAD_SECONDS', 600), distanceTolerance: numeric('LINE_DISTANCE_TOLERANCE_METRES', 800), realtimeSampling });
    if (lineFeeds.size >= 64) lineFeeds.delete(lineFeeds.keys().next().value);
-   const entry={feed,directory};lineFeeds.set(key,entry);return entry;
+   const entry={feed,directory,zipSha256:manifest.zipSha256};lineFeeds.set(key,entry);return entry;
   })();
   pendingLineFeeds.set(key,pending);
   try{return await pending;}finally{if(pendingLineFeeds.get(key)===pending)pendingLineFeeds.delete(key);}
  }
+ const lineArchives=createLineArchives();
+ const answerCors=createCors(process.env.CORS_ALLOW_ORIGIN||'');
  const aggregateRT = enabled.rt && enabled.selected && enabled.rtMode==='periodic' ? createAggregateRT({
   getPublishedInputs:()=>publishedInputs(lineDataDir,verifier), getLineFeed, now,
   vpIntervalMs:numeric('LINE_AGGREGATE_VP_INTERVAL_MS',60000), tuIntervalMs:numeric('LINE_AGGREGATE_TU_INTERVAL_MS',30000),
@@ -197,6 +201,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
   let u;try{u=new URL(req.url,'http://localhost');}catch{return respond(400,{error:'invalid_url'});}
   if (u.pathname.startsWith('/v1/')) u.pathname = u.pathname.slice(3);
   const compatible = new Map([['topology/lines','static'],['topology/routes','static'],['topology/stops','static'],['topology/routestops','static'],['topology/version','static'],['cartography/operators','static'],['cartography/provinces','static'],['cartography/municipalities','static'],['cartography/coordinates','static'],['cartography/routeCoordinates','static'],['timetable/routes','schedule'],['timetable/trips','schedule'],['timetable/theoreticalarrivaltimes','schedule'],['estimations','realtime'],['time/zeroTime','static'],['vehiclestatus/vehiclepositions','realtime'],['incident','realtime']]);
+  if(answerCors(req,res))return;
   const prefix='/mobileappgatewayserviceapi/api/';
   if(u.pathname.startsWith(prefix)){
    const path=u.pathname.slice(prefix.length), kind=compatible.get(path); if(!kind)return respond(404,{error:'not_found'});
@@ -283,15 +288,10 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
      if(match[2]==='diagnostics')return respond(200,demandRT.status());
      return demandRT.serve(req,res,match[2],respond,match[1]);
     }
-    const {feed, directory} = await getLineFeed(match[1]);
+    const {feed, directory, zipSha256} = await getLineFeed(match[1]);
     if (match[2] !== 'gtfs-static.zip') return feed.serve(req, res, match[2]);
     const file = path.join(directory, 'gtfs-static.zip');
-    const info = await stat(file);
-    res.writeHead(200, {'content-type':'application/zip','content-length':info.size,'cache-control':'no-store'});
-    const stream = createReadStream(file);
-    stream.on('error', () => res.destroy());
-    res.on('close', () => stream.destroy());
-    return stream.pipe(res);
+    return await lineArchives.serve(req, res, file, zipSha256);
    } catch (error) { return respond(error.code === 'ENOENT' ? 404 : 503, {error:'line_unavailable'}); }
   }
   if(req.method!=='GET')return respond(405,{error:'method_not_allowed'}); if(u.pathname==='/health')return respond(200,{status:'ok',version:API_VERSION});
