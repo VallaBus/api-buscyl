@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlparse
 from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler
+from local_source import identified
 
 MAX_LINES = 5000
 MAX_BYTES = 4 * 1024 * 1024
@@ -77,7 +78,7 @@ def local_get(base, name):
     if u.scheme!='http' or u.hostname not in ('127.0.0.1','localhost','::1') or u.username or u.password:
         raise ValueError('selection_requires_local_cache')
     try:
-        with build_opener(ProxyHandler({}),NoRedirect()).open(base.rstrip('/')+'/'+name, timeout=30) as r:
+        with build_opener(ProxyHandler({}),NoRedirect()).open(identified(base.rstrip('/')+'/'+name), timeout=30) as r:
             raw = r.read(MAX_BYTES+1)
             if len(raw)>MAX_BYTES:
                 raise ValueError('selection_response_too_large')

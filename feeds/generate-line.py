@@ -28,6 +28,7 @@ import static_checkpoint as checkpoints
 import static_date_work as date_work
 import static_edf as edf
 import night_topology as night
+import local_source
 from collections import Counter
 
 ROOT = Path(__file__).resolve().parent
@@ -77,9 +78,10 @@ def get(base, endpoint, params=None, receipt=False, proof=False):
         if parsed.scheme!='http' or parsed.hostname not in allowed or parsed.username or parsed.password or parsed.path not in ('','/') or parsed.query or parsed.fragment:raise ValueError('EDF source must be local authority')
         class NoRedirect(urllib.request.HTTPRedirectHandler):
             def redirect_request(self,*args,**kwargs):return None
-        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect()).open
+        direct=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+        opener=lambda address,timeout:direct.open(local_source.identified(address),timeout=timeout)
         deadline=float(os.environ['LINE_STATIC_EDF_DEADLINE_UNIX'])
-    else:opener=urllib.request.urlopen;deadline=None
+    else:opener=local_source.open_source;deadline=None
     while attempt<3:
         if deadline is not None and time.time()>=deadline:raise LocalStaticDeferred('local static window ended')
         with request_lock:

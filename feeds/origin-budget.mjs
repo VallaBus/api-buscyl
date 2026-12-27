@@ -90,6 +90,37 @@ function retryDelay(value, now) {
  const date=Date.parse(value || '');
  return Number.isFinite(date) && date>now ? date-now : 1800000;
 }
+const dayPattern=/^\d{4}-\d{2}-\d{2}$/;
+const count=n=>Number.isSafeInteger(n)&&n>=0;
+function validLedger(l,withRate) {
+ if(!l || l.version!==1 || !dayPattern.test(l.day) || !['static','realtime','total'].every(k=>count(l.counts?.[k])) ||
+    l.counts.total!==l.counts.static+l.counts.realtime) return false;
+ const aux=l.auxiliary;
+ if(aux!==undefined && (!dayPattern.test(aux?.day||'') || aux.day>l.day || !count(aux.count) || aux.count>50 ||
+    aux.day===l.day&&aux.count>l.counts.realtime)) return false;
+ if(withRate && (!count(l.lastStart) || l.rate!==undefined&&!validRateState(l.rate,l))) return false;
+ return Number.isFinite(l.cooldownUntil) && Number.isFinite(l.lastStart) && count(l.failures) &&
+  typeof l.blocked==='boolean' && [null,'rate_limit','transport'].includes(l.cooldownReason);
+}
+// Operator action after reviewing a 401/403. Requires the stopped service's lock,
+// refuses a state it cannot validate and changes nothing but the block.
+export async function unblockOrigin(directory) {
+ const file=path.resolve(directory,'.origin-ledger.json');
+ if(!fs.existsSync(file)) throw fault('origin_ledger_missing');
+ const lock=await acquire(file+'.lock');
+ try {
+  let ledger;try{ledger=JSON.parse(fs.readFileSync(file,'utf8'));}catch{}
+  if(!validLedger(ledger,ledger?.rate!==undefined)) throw fault('origin_ledger_invalid');
+  const marker=path.resolve(directory,'.origin-blocked.json'), changed=ledger.blocked||fs.existsSync(marker);
+  if(ledger.blocked) atomic(file,{...ledger,blocked:false});
+  fs.rmSync(marker,{force:true}); // The scheduler's own pause for the same rejection.
+  return changed;
+ } finally {
+  // The lock is free only when its holder has ended.
+  const released=new Promise(resolve=>lock.exitCode!==null||lock.signalCode!==null?resolve():lock.once('exit',resolve));
+  lock.stdin.end();await released;
+ }
+}
 export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR || './data/lines',
  now=Date.now, sleep=ms=>new Promise(r=>setTimeout(r,ms))}={}) {
  const cfg=config(env), file=path.resolve(directory,'.origin-ledger.json');
@@ -111,15 +142,7 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
    lock.on('exit',()=>{lost=true;});
    try {
     ledger=JSON.parse(fs.readFileSync(file,'utf8'));
-    if(ledger.version!==1 || !/^\d{4}-\d{2}-\d{2}$/.test(ledger.day) ||
-       !['static','realtime','total'].every(k=>Number.isSafeInteger(ledger.counts?.[k]) && ledger.counts[k]>=0) ||
-       ledger.counts.total!==ledger.counts.static+ledger.counts.realtime ||
-       (ledger.auxiliary!==undefined&&(!/^\d{4}-\d{2}-\d{2}$/.test(ledger.auxiliary?.day||'')||ledger.auxiliary.day>ledger.day||!Number.isSafeInteger(ledger.auxiliary.count)||ledger.auxiliary.count<0||ledger.auxiliary.count>50||ledger.auxiliary.day===ledger.day&&ledger.auxiliary.count>ledger.counts.realtime)) ||
-       (cfg.mode==='rate'&&(!Number.isSafeInteger(ledger.lastStart)||ledger.lastStart<0||ledger.rate!==undefined&&!validRateState(ledger.rate,ledger))) ||
-       !Number.isFinite(ledger.cooldownUntil) || !Number.isFinite(ledger.lastStart) ||
-       !Number.isSafeInteger(ledger.failures) || ledger.failures<0 || typeof ledger.blocked!=='boolean' ||
-       ![null,'rate_limit','transport'].includes(ledger.cooldownReason))
-     throw Error('invalid');
+    if(!validLedger(ledger,cfg.mode==='rate')) throw Error('invalid');
    } catch(e) {
     if(e.code!=='ENOENT' || fs.existsSync(file+'.initialized')) throw fault('origin_ledger_invalid');
     // Mark initialization before creating the ledger. An interrupted bootstrap
@@ -255,6 +278,9 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
     if(response.status===401 || response.status===403) ledger.blocked=true;
     else if(response.status===429) {cooldown('rate_limit',now()+retryDelay(response.headers?.get?.('retry-after'),now()));}
     else if(response.ok) ledger.failures=0;
+    // Other 4xx answers (except a timeout) describe one request; the origin is
+    // reachable, so they neither open the shared circuit nor close it.
+    else if(response.status>=400 && response.status<500 && response.status!==408) {}
     else {ledger.failures++;if(ledger.failures>=cfg.failures)
      {cooldown('transport',now()+cfg.backoff);}}
     save();
