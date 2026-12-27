@@ -6,6 +6,7 @@ from __future__ import annotations
 import csv, hashlib, io, json, os, tempfile, zipfile
 from collections import defaultdict
 from pathlib import Path
+from urllib.parse import urlsplit
 
 PK = {
     'agency.txt': ('agency_id',), 'routes.txt': ('route_id',),
@@ -32,9 +33,15 @@ def feed_info_row(first, last, tables):
     text. The dates count too, because extending them may add no service.
     """
     setting = lambda name, default: ' '.join(os.environ.get(name, '').split()) or default
+    def url(name, default):
+        value = setting(name, default)
+        try: parts = urlsplit(value); valid = parts.scheme in ('http', 'https') and bool(parts.hostname) and ' ' not in value
+        except ValueError: valid = False
+        if not valid: raise AggregateError(f'{name} must be a complete http(s) URL')
+        return value
     version = hashlib.sha256(json.dumps([first, last, sorted(tables.items())]).encode()).hexdigest()[:12]
-    return (setting('GTFS_PUBLISHER_NAME', 'API Buscyl (no oficial)'), setting('GTFS_PUBLISHER_URL', PROJECT_URL), 'es',
-            first.replace('-', ''), last.replace('-', ''), version, setting('GTFS_CONTACT_URL', PROJECT_URL + '/issues'))
+    return (setting('GTFS_PUBLISHER_NAME', 'API Buscyl (no oficial)'), url('GTFS_PUBLISHER_URL', PROJECT_URL), 'es',
+            first.replace('-', ''), last.replace('-', ''), version, url('GTFS_CONTACT_URL', PROJECT_URL + '/issues'))
 
 def _read_one(line_id: str, archive_path: str):
     tables, headers = {}, {}

@@ -11,7 +11,7 @@ from unittest.mock import patch
 import zipfile
 FEEDS=Path(__file__).resolve().parents[1]/'feeds'
 sys.path.insert(0,str(FEEDS))
-from gtfs_static import build_generation
+from gtfs_static import AggregateError,build_generation
 def load(name,file):
     spec=importlib.util.spec_from_file_location(name,FEEDS/file);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);return module
 rebuild=load('feed_info_rebuild','rebuild-agency-names.py')
@@ -55,6 +55,13 @@ class FeedInfoTest(unittest.TestCase):
             self.assertIn('no oficial',default['feed_publisher_name'])
             self.assertEqual((own['feed_publisher_name'],own['feed_publisher_url'],own['feed_contact_url']),('Mi, "red"','https://red.example','https://red.example/c'))
             self.assertEqual(own['feed_version'],default['feed_version'])
+    def test_an_invalid_url_stops_the_aggregate_and_names_the_setting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archives={'x':line_zip(directory,'x')}
+            for name in ('GTFS_PUBLISHER_URL','GTFS_CONTACT_URL'):
+                for value in ('mi web','red.example','ftp://red.example','https://','https://red.example/a b','https://[x'):
+                    with self.subTest(name=name,value=value),self.assertRaisesRegex(AggregateError,name):self.aggregate(directory,'bad',archives,**{name:value})
+            self.assertFalse((Path(directory)/'bad'/'current.json').exists())
     def test_renaming_agencies_keeps_the_tables_of_the_original_feed(self):
         for has_info in (True,False):
             with self.subTest(has_info=has_info),tempfile.TemporaryDirectory() as directory:
