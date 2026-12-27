@@ -62,6 +62,19 @@ test('invalid parameters on known compatible routes never reach the origin',asyn
  });
 });
 
+test('the compatible API forwards a date with a time as written and refuses impossible ones',async()=>{
+ const seen=[];
+ await withService({fetchFn:async url=>{seen.push(new URL(url).searchParams.get('date'));return reply([]);}},async base=>{
+  const status=async(prefix,date)=>(await fetch(`${base}${prefix}?organizationAppId=1&routeAppId=${stop(1)}&date=${encodeURIComponent(date)}`)).status;
+  const trips=compatible+'timetable/trips',valid=['2026-02-20','2026-02-20T00:00:00','2026-02-20T00:00:00Z','2026-02-20T00:00:00.000Z','2026-02-20T00:00:00+01:00'];
+  for(const date of valid)assert.equal(await status(trips,date),200,date);
+  assert.deepEqual(seen,valid);
+  for(const date of ['2026-02-30T00:00:00Z','2026-02-20T25:00:00Z','2026-02-20T00:00:00Z&x=1','2026-02-20 00:00','20/02/2026'])assert.equal(await status(trips,date),400,date);
+  assert.equal(await status('/v1/trips','2026-02-20T00:00:00Z'),400);
+  assert.equal(seen.length,valid.length);
+ });
+});
+
 test('a GET body is not sent and does not split the cache',async()=>{
  const seen=[];
  await withService({fetchFn:async(url,options)=>{seen.push(options);return reply([]);}},async(base,port,budget)=>{
