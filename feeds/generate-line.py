@@ -28,6 +28,7 @@ import static_checkpoint as checkpoints
 import static_date_work as date_work
 import static_edf as edf
 import night_topology as night
+import local_source
 from collections import Counter
 
 ROOT = Path(__file__).resolve().parent
@@ -89,7 +90,7 @@ def get(base, endpoint, params=None, receipt=False, proof=False):
             time.sleep(max(0, next_request - time.monotonic()))
             next_request = time.monotonic() + interval
         try:
-            with opener(url, timeout=30) as response:
+            with opener(local_source.identified(url), timeout=30) as response:
                 value = json.load(response)
                 if not isinstance(value, dict) or 'data' not in value:
                     raise ValueError(f'Unexpected response for {endpoint}')
