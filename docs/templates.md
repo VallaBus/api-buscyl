@@ -1,6 +1,6 @@
 # Generación estática por plantillas
 
-El modo predeterminado es `LINE_TEMPLATE_MODE=exact` con reutilización incremental de llegadas exactas. Consulta la lista oficial de viajes por recorrido y fecha según la planificación rotatoria de listas; solo reutiliza llegadas exactas verificables de la misma expedición y fecha. El modo opcional `validated` requiere `LINE_TEMPLATE_MODEL`, una ruta a un modelo local construido exclusivamente con instantáneas exactas. No se habilita automáticamente.
+El modo predeterminado es `LINE_TEMPLATE_MODE=exact` con reutilización incremental de llegadas exactas. Consulta la lista oficial de viajes por recorrido y fecha según la planificación rotatoria de listas; solo reutiliza llegadas exactas verificables de la misma expedición y fecha. El modo opcional `validated` requiere `LINE_TEMPLATE_MODEL`, una ruta a un modelo local construido exclusivamente con instantáneas exactas. No se habilita automáticamente. `LINE_TEMPLATE_MODE` solo se usa si `LINE_STATIC_MODE` no está definida; Compose la define siempre, así que con Compose use `LINE_STATIC_MODE=template`.
 
 ## Preparación y evaluación
 

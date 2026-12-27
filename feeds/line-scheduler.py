@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
 ZONE = ZoneInfo('Europe/Madrid')
+SELECTION_RETRY_SECONDS = 1800
 import line_selection
 
 
@@ -135,15 +136,20 @@ def main():
             if selected is not None and selected:
                 resolution=read_state(selection_status)
                 same=resolution.get('selection')==selected and resolution.get('date')==today
-                if not same and time.time()>=max(cooldown,budget_until) and not blocked_file.exists():
-                    # Persist attempt before network I/O; no retry on crash or origin failure today.
-                    resolution={'selection':selected,'date':today,'status':'attempted'}
+                attempted_at=resolution.get('attemptedAt')
+                # One success per day; a failed or interrupted attempt waits like a failed line.
+                settled=same and (resolution.get('status')=='resolved' or
+                    isinstance(attempted_at,(int,float)) and 0<=time.time()-attempted_at<SELECTION_RETRY_SECONDS)
+                if not settled and time.time()>=max(cooldown,budget_until) and not blocked_file.exists():
+                    # Persist attempt before network I/O, so a crash also respects the pause.
+                    resolution={'selection':selected,'date':today,'status':'attempted','attemptedAt':time.time()}
                     save_durable_state(selection_status,resolution)
                     try:
                         doc=line_selection.resolve(directory,selected,os.environ.get('LINE_SOURCE_URL','http://127.0.0.1:3102'))
                         resolution.update(status='resolved',count=len(doc['entries']),receipts=doc['receipts'])
-                    except (OSError,ValueError,KeyError,TypeError,AttributeError):
+                    except (OSError,ValueError,KeyError,TypeError,AttributeError) as exc:
                         resolution.update(status='failed')
+                        print(f'Line selection failed ({type(exc).__name__}); retry after 30 minutes',file=sys.stderr,flush=True)
                     save_durable_state(selection_status,resolution)
                 lines=load_lines()
                 if not lines or resolution.get('status')!='resolved' or resolution.get('date')!=today or resolution.get('selection')!=selected:
