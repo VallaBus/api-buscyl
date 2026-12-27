@@ -228,15 +228,13 @@ def validate_list(date,route,items,instant):
 def validate_arrivals(date,trip,items,stops,instant,official_route_stops=None):
     route=trip['iIdLineaTrayecto'];start,end=trip_times(trip,date,route,instant)
     if not isinstance(items,list) or not items:raise ValueError('checkpoint missing arrivals')
-    service=dt.date.fromisoformat(date);ordered=sorted(items,key=lambda a:a['iOrden']);orders=set();used=set();times=[];local_seconds=[];membership={}
+    service=dt.date.fromisoformat(date);ordered=sorted(items,key=lambda a:a['iOrden']);orders=set();used=set();times=[];membership={}
     for arrival in ordered:
         sid,order=arrival['iIdParada'],arrival['iOrden']
         if sid not in stops or type(order) is not int or order<0 or order in orders:raise ValueError('checkpoint invalid stop sequence')
         orders.add(order);used.add(sid);membership[order]=sid;at=instant(arrival['dtHora']);times.append(at)
-        loc=at.astimezone(ZONE);days=(loc.date()-service).days
-        if days not in (0,1):raise ValueError('checkpoint invalid arrival service day')
-        local_seconds.append(days*86400+loc.hour*3600+loc.minute*60+loc.second)
-    if times[0]!=start or times[-1]!=end or any(a>b for a,b in zip(times,times[1:])) or any(a>b for a,b in zip(local_seconds,local_seconds[1:])):
+        if (at.astimezone(ZONE).date()-service).days not in (0,1):raise ValueError('checkpoint invalid arrival service day')
+    if times[0]!=start or times[-1]!=end or any(a>b for a,b in zip(times,times[1:])):
         raise ValueError('checkpoint inconsistent trip/arrival times')
     # Independently verified routeStops may already exist in a caller's context.
     # Do not perform an extra source request solely for this optimization. Exact

@@ -1,4 +1,5 @@
 // Experimental demand-only observation connector. No transport dependency.
+import {gtfsService} from './gtfs-time.mjs';
 import gtfs from 'gtfs-realtime-bindings';
 import {associate,matchVehicles} from './line-feed.mjs';
 import {createInferenceTracker} from './inference.mjs';
@@ -66,7 +67,7 @@ export function createDemandLinker({mode='disabled',now=Date.now,maxAgeMs=90000,
     if(!trip||!UUID.test(trip.trip.iIdExpedicion)||!UUID.test(route)||!DAY.test(c.serviceDate)||!c.serviceDaySafe||!m.inferredVehicleId||!m.positionEvidence)continue;
     const updates=c.updates.filter(u=>Number.isInteger(u.sequence)&&Number.isFinite(u.estimated)&&u.estimated>=t&&Number.isFinite(u.delay)&&plan.checked.stopCodes.has(u.stopId)).sort((a,b)=>a.sequence-b.sequence);
     if(updates.length<1||new Set(updates.map(x=>x.sequence)).size!==updates.length)continue;
-    const descriptor={tripId:c.tripId,routeId:route,startDate:c.serviceDate.replaceAll('-',''),scheduleRelationship:0};
+    const descriptor={tripId:c.tripId,routeId:route,startDate:gtfsService(c.serviceDate,c.start).date,scheduleRelationship:0};
     const rec={tripId:c.tripId,routeId:route,shapeId:m.routeId,serviceDate:c.serviceDate,end:c.end,operationalId:m.operationalTripId,vehicleId:m.inferredVehicleId,at:earliest,positionAt:receipts.get(m.inferredVehicleId),descriptor,
       updates:updates.map(u=>({stopId:plan.checked.stopCodes.get(u.stopId),stopSequence:u.sequence,arrival:{time:Math.floor(u.estimated/1000),delay:Math.round(u.delay)}})),position:{latitude:m.positionEvidence.lat,longitude:m.positionEvidence.lon}};
     state.records.push(rec);counters.confirmed++;

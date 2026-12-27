@@ -485,6 +485,7 @@ def assemble_date_window(args,line_id,first):
                   'counts':[{'date':doc['date'],'trips':len(doc['snapshot']['trips'])} for doc in docs],'operatorId':context['operator']['iIdOperator'],'fetchedAt':fetched,
                   'sourceFingerprint':context['fingerprint'],'arrivalFetchedAt':arrival_at,'listFetchedAt':list_at,'listRefreshMode':'all' if policy['list_all'] else 'rolling',
                   'listRefreshPending':sorted({r for doc in docs for r in doc.get('pendingRouteIds',[])}),'dateWork':{'version':1,'sourceNamespace':namespace,'digest':work_digest,'zipSha256':hashlib.sha256((stage/'gtfs-static.zip').read_bytes()).hexdigest()},'crossDateEvidence':{},'crossDatePatterns':{},'templateModelHash':None,'templateInferred':{}}
+        manifest['zipSha256']=manifest['dateWork']['zipSha256']
         (stage/'manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf8')
         subprocess.run(['node',str(ROOT/'validate-line.mjs'),str(stage)],check=True)
         # Durably stage the exact files before taking the shared topology lock.
@@ -997,6 +998,7 @@ def generate(args):
                     'templateInferred': inferred_by_date, 'templateMetrics': dict(optimization)}
         if checkpoint:
             manifest['checkpointMetrics'] = dict(checkpoint.metrics)
+        manifest['zipSha256'] = hashlib.sha256((stage / 'gtfs-static.zip').read_bytes()).hexdigest()
         (stage / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf8')
         subprocess.run(['node', str(ROOT / 'validate-line.mjs'), str(stage)], check=True)
         stage.rename(final)

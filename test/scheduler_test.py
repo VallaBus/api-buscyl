@@ -99,6 +99,48 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(calls,ids)
             self.assertEqual(json.loads((root/'.selection-cursor.json').read_text())['next'],0)
 
+    def test_failed_selection_is_retried_the_same_day_after_a_pause(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);lid='00000000-0000-4000-8000-000000000001'
+            status_file=root/'.selection-status.json'
+            def resolved(*args):
+                stamp=dt.datetime.now(dt.timezone.utc).isoformat()
+                doc=dict(version=1,selection=[lid],selectionKey=scheduler.line_selection.selection_key([lid]),
+                         entries=[dict(lineId=lid,operatorId='TEST',shortName='T1')],receipts=dict(lines=stamp,operators=stamp))
+                (root/'.resolved-selection.json').write_text(json.dumps(doc))
+                return doc
+            env=dict(LINE_DATA_DIR=directory,LINE_SELECTION=json.dumps([lid]))
+            done=type('Result', (), dict(returncode=0))()
+            with patch.dict(os.environ,env,clear=True),patch.object(scheduler.subprocess,'run',return_value=done) as run,patch.object(scheduler.line_selection,'resolve',side_effect=[OSError('offline'),resolved]) as resolve,patch('sys.argv',['scheduler','--once']),contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(scheduler.main(),1)
+                self.assertEqual(scheduler.main(),1)
+                self.assertEqual(resolve.call_count,1) # still inside the pause
+                state=json.loads(status_file.read_text());self.assertEqual(state['status'],'failed')
+                state['attemptedAt']=time.time()-1801;status_file.write_text(json.dumps(state))
+                resolve.side_effect=resolved
+                self.assertEqual(scheduler.main(),0)
+                self.assertEqual(scheduler.main(),0)
+                self.assertEqual(resolve.call_count,2) # a resolved day is not repeated
+                self.assertEqual(run.call_count,1)
+
+    def test_selection_waits_while_the_clock_is_behind_its_last_attempt(self):
+        lid='00000000-0000-4000-8000-000000000001';now=time.time()
+        today=dt.datetime.now(scheduler.ZONE).date();tomorrow=(today+dt.timedelta(days=1)).isoformat()
+        env=dict(LINE_SELECTION=json.dumps([lid]))
+        # Also when the clock had already reached another day, and after a success.
+        for status in ('failed','attempted','resolved'):
+            for date,ahead,expected in ((today.isoformat(),600,0),(tomorrow,86400,0),(tomorrow,-1,1)):
+                with self.subTest(status=status,ahead=ahead),tempfile.TemporaryDirectory() as directory:
+                    status_file=Path(directory)/'.selection-status.json'
+                    before=dict(selection=[lid],date=date,status=status,attemptedAt=now+ahead);status_file.write_text(json.dumps(before))
+                    errors=io.StringIO()
+                    with patch.dict(os.environ,dict(env,LINE_DATA_DIR=directory),clear=True),patch.object(scheduler.subprocess,'run') as run,patch.object(scheduler.line_selection,'resolve',side_effect=OSError('offline')) as resolve,patch('sys.argv',['scheduler','--once']),contextlib.redirect_stderr(errors):
+                        self.assertEqual(scheduler.main(),1)
+                    self.assertEqual(resolve.call_count,expected);self.assertEqual(run.call_count,0)
+                    if not expected:
+                        self.assertEqual(json.loads(status_file.read_text()),before)
+                        self.assertIn('clock is behind',errors.getvalue())
+
     def test_cooldown_stops_the_pass(self):
         with tempfile.TemporaryDirectory() as directory:
             lines = [dict(lineId=f'00000000-0000-4000-8000-{n:012d}') for n in (1, 2)]
