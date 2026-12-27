@@ -82,6 +82,10 @@ Un agregado verificado que cubre el día actual permanece utilizable aunque fall
 
 El RT agregado usa snapshots materializados y no dispara consultas al origen por cada lectura HTTP. Por defecto se activa el modo bajo demanda con una selección válida; las lecturas agregadas solo consumen la caché y no provocan nuevas consultas. Una respuesta vacía no demuestra ausencia de servicio. Una asociación incierta se descarta; las posiciones sin asociación no identifican un viaje. Los feeds no disponibles devuelven 503. Existe una extensión JSON opcional de predicciones independientes que **no forma parte de GTFS Realtime**. Consulte [tiempo real](realtime.md) para contratos, límites y modos.
 
+## Horas y cambio de hora
+
+Los horarios se cuentan desde el mediodía menos 12 horas, como exige GTFS. Por eso, los dos días al año en que cambia la hora, `stop_times.txt` puede no coincidir con la hora local. En el cambio de octubre, los viajes que salen entre las 00:00 y las 00:59 pertenecen al día de servicio anterior y usan un servicio propio, con el sufijo `-previous`.
+
 ## Desarrollo
 
 Node.js 24 LTS (24.22.3 o posterior dentro de la versión 24), Python 3 con zoneinfo, y sistema POSIX.
@@ -131,12 +135,6 @@ Al ofrecer una versión modificada del servicio por red, facilite a los usuarios
  readiness or realtime behavior.
 
 ### Agency display names and offline presentation-only updates
-
-Los horarios se cuentan desde el mediodía menos 12 horas, como exige GTFS. Por
-eso, los dos días al año en que cambia la hora, `stop_times.txt` puede no
-coincidir con la hora local. En el cambio de octubre, los viajes que salen entre
-las 00:00 y las 00:59 pertenecen al día de servicio anterior y usan un servicio
-propio, con el sufijo `-previous`.
 
 Static exports keep the source operator identifier as `agency_id`, while
 `agency_name` prefers the actual official operator name (`sOperator`) over the
