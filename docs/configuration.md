@@ -21,6 +21,7 @@ Todas las variables de entorno, con su valor por defecto. Para empezar solo hace
 | `ORIGIN_URL` | Origen público | URL base del origen compatible |
 | `OUTBOUND_PROXY_URL` | Vacío | Proxy SOCKS5 autorizado hacia el origen |
 | `ORIGIN_TIMEOUT_MS` | `10000` | Espera máxima de cada consulta al origen |
+| `CORS_ALLOW_ORIGIN` | Vacío | Sitios desde los que un navegador puede llamar a la API, separados por comas (`*`, cualquiera) |
 | `CLIENT_MISS_LIMIT_PER_MINUTE` | `0` (desactivado) | Consultas fuera de caché por cliente y minuto |
 | `CLIENT_ADDRESS_HEADER` | Vacío | Cabecera con la dirección del cliente, detrás de un proxy inverso |
 | `TRUSTED_PROXY_ADDRESSES` | Vacío | Proxies de los que se acepta esa cabecera (direcciones o rangos CIDR) |
