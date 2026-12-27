@@ -78,7 +78,7 @@ Las rutas admiten el prefijo `/v1`. Las consultas siguientes utilizan GET; las r
 
 ### Disponibilidad y tiempo real
 
-Cada ZIP incluye `feed_info.txt`, con este proyecto como editor y las fechas que cubre, tengan o no servicio. `feed_version` solo cambia si cambia el contenido. Los operadores figuran en `agency.txt`.
+El ZIP consolidado incluye `feed_info.txt`, con el editor y las fechas que cubre, tengan o no servicio. Los ZIP por línea no lo llevan. `feed_version` cambia cuando cambian los datos, incluidos los nombres de los operadores, o las fechas cubiertas. En una instalación propia, indique su editor con `GTFS_PUBLISHER_NAME`, `GTFS_PUBLISHER_URL` y `GTFS_CONTACT_URL` (URL completas); se aplican en la siguiente generación. Los operadores figuran en `agency.txt`.
 
 Un agregado verificado que cubre el día actual permanece utilizable aunque falle una actualización. Cuando caduca, `/v1/ready` devuelve 503; el ZIP se conserva como histórico e incluye `X-Aggregate-Status: expired`, `X-Aggregate-Date-From/To` y `X-Generation-Id`. Los consumidores deben comprobar estado y cobertura antes de importar. Una generación corrupta o ausente no se sirve. Véase [disponibilidad operativa](operational-availability.md).
 

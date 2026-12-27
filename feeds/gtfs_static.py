@@ -15,6 +15,8 @@ PK = {
     'calendar.txt': ('service_id',),
     'shapes.txt': ('shape_id', 'shape_pt_sequence'),
 }
+# Only in the aggregate. Line archives keep their tables, so an earlier version
+# of this program can still read them after a rollback.
 FEED_INFO = 'feed_info.txt'
 FEED_INFO_HEADER = ('feed_publisher_name', 'feed_publisher_url', 'feed_lang', 'feed_start_date', 'feed_end_date', 'feed_version', 'feed_contact_url')
 PROJECT_URL = 'https://github.com/VallaBus/api-buscyl'
@@ -26,16 +28,18 @@ class AggregateError(ValueError):
 def feed_info_row(first, last, tables):
     """Publisher and covered ISO dates, with or without service.
 
-    The version identifies the content: `tables` maps each file name to its text.
+    The version identifies the content: `tables` maps each file name to its
+    text. The dates count too, because extending them may add no service.
     """
-    version = hashlib.sha256(json.dumps(sorted(tables.items())).encode()).hexdigest()[:12]
-    return ('API Buscyl (no oficial)', PROJECT_URL, 'es', first.replace('-', ''), last.replace('-', ''), version, PROJECT_URL + '/issues')
+    setting = lambda name, default: ' '.join(os.environ.get(name, '').split()) or default
+    version = hashlib.sha256(json.dumps([first, last, sorted(tables.items())]).encode()).hexdigest()[:12]
+    return (setting('GTFS_PUBLISHER_NAME', 'API Buscyl (no oficial)'), setting('GTFS_PUBLISHER_URL', PROJECT_URL), 'es',
+            first.replace('-', ''), last.replace('-', ''), version, setting('GTFS_CONTACT_URL', PROJECT_URL + '/issues'))
 
 def _read_one(line_id: str, archive_path: str):
     tables, headers = {}, {}
     with zipfile.ZipFile(archive_path) as zf:
-        # Describes one line only: the aggregate writes its own.
-        names = {n for n in zf.namelist() if not n.endswith('/')} - {FEED_INFO}
+        names = {n for n in zf.namelist() if not n.endswith('/')}
         missing = REQUIRED - names
         if missing: raise AggregateError(f'{line_id}: missing required tables {sorted(missing)}')
         unknown = names - set(PK)
