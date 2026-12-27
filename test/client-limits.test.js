@@ -9,6 +9,7 @@ import path from 'node:path';
 import {createService} from '../src.js';
 import {createOriginBudget,unblockOrigin} from '../feeds/origin-budget.mjs';
 import {createClientLimit,trustedProxies} from '../feeds/client-limit.mjs';
+import {listenerAuthority,listenerUrl} from '../feeds/listener.mjs';
 import {createNegativeCache} from '../feeds/negative-cache.mjs';
 
 const compatible='/mobileappgatewayserviceapi/api/';
@@ -76,6 +77,25 @@ test('the limit starts again each minute',()=>{
  admit(req);assert.throws(()=>admit(req),error=>error.retryAfter==='1');clock=60000;admit(req);
 });
 
+test('a clock that goes back gives nobody a new quota',()=>{
+ let clock=600000;const admit=createClientLimit({limit:1,now:()=>clock}),via=n=>denied(admit,request('192.0.2.'+n));
+ assert.equal(via(1),false);
+ for(const back of [599999,540000,0]){clock=back;assert.equal(via(1),true,String(back));}
+ assert.equal(via(2),false);assert.equal(via(2),true); // new clients still have theirs
+ clock=659999;assert.equal(via(1),true);clock=660000;assert.equal(via(1),false);
+});
+
+test('changing the system time does not affect the quotas of the service',async()=>{
+ const {now}=Date;let shift=0;Date.now=()=>now()+shift;
+ try{
+  await withService({clientLimit:{limit:1,header:'',proxies:''},fetchFn:async()=>reply([])},async base=>{
+   const eta=async n=>(await fetch(base+'/v1/estimations?routePointAppId='+stop(n))).status;
+   assert.equal(await eta(1),200);
+   for(const [n,at] of [[2,-3600000],[3,3600000],[4,0]]){shift=at;assert.equal(await eta(n),429,String(at));}
+  });
+ }finally{Date.now=now;}
+});
+
 test('the limit counts requests that would reach the origin, on every route',async()=>{
  let calls=0;
  await withService({clientLimit:{limit:2,header:'x-real-ip',proxies:'127.0.0.1'},internalToken:'token',fetchFn:async()=>{calls++;return reply([]);}},async base=>{
@@ -104,10 +124,35 @@ print(json.dumps([not isinstance(f(u),str) and dict(f(u).unredirected_hdrs)=={'X
  const own=['http://127.0.0.1:3102/lines','http://localhost:3102/lines','http://[::1]:3102/lines','http://192.0.2.10:3102/lines'];
  const other=['http://127.0.0.1:3103/lines','http://192.0.2.11:3102/lines','http://192.0.2.10/lines','https://192.0.2.10:3102/lines','http://example.org:3102/lines','http://127.0.0.1.example.org:3102/x','http://192.0.2.10@example.org:3102/x'];
  const every={addresses:['127.0.0.1','::1','192.0.2.10','fe80::1%eth0'],port:3102};
- assert.deepEqual(await sent(every,own),[true,true,true,true]);
+ assert.deepEqual(await sent(every,own),[true,false,true,true]); // a name may lead to another listener
  assert.deepEqual(await sent(every,other),other.map(()=>false));
  assert.deepEqual(await sent({addresses:['192.0.2.10'],port:3102},own),[false,false,false,true]); // HOST=192.0.2.10
  for(const [authority,token] of [[every,''],[null,'t'],[{port:3102},'t']])assert.deepEqual(await sent(authority,own,token),[false,false,false,false]);
+});
+test('only the effective address and family of the listener are its own',()=>{
+ const interfaces={lo:[{address:'127.0.0.1',family:'IPv4'},{address:'::1',family:'IPv6'}],eth0:[{address:'192.0.2.10',family:'IPv4'},{address:'2001:db8::1',family:'IPv6'}]},port=3102;
+ for(const [address,family,addresses,url] of [
+  ['0.0.0.0','IPv4',['127.0.0.1','192.0.2.10'],'http://127.0.0.1:3102'],['::','IPv6',['::1','2001:db8::1'],'http://[::1]:3102'],
+  ['127.0.0.1','IPv4',['127.0.0.1'],'http://127.0.0.1:3102'],['192.0.2.10','IPv4',['192.0.2.10'],'http://192.0.2.10:3102'],['::1','IPv6',['::1'],'http://[::1]:3102']]){
+  assert.deepEqual(JSON.parse(listenerAuthority({address,family,port},interfaces)),{addresses,port});assert.equal(listenerUrl({address,family,port}),url);
+ }
+});
+test('another listener on the same port of the other family never receives the token',async t=>{
+ const seen={own:[],other:[]},listen=(name,options)=>new Promise((resolve,reject)=>{const server=http.createServer((req,res)=>{seen[name].push(req.headers['x-buscyl-internal']??null);res.end('{}');});
+  server.once('error',reject);server.listen(options,()=>resolve(server));});
+ for(const [own,other,ownUrl,otherUrl] of [
+  [{host:'0.0.0.0'},{host:'::1'},'127.0.0.1','[::1]'],[{host:'127.0.0.1'},{host:'::1'},'127.0.0.1','[::1]'],[{host:'::',ipv6Only:true},{host:'0.0.0.0'},'[::1]','127.0.0.1']]){
+  const servers=[];seen.own=[];seen.other=[];
+  try{
+   try{servers.push(await listen('own',{...own,port:0}));servers.push(await listen('other',{...other,port:servers[0].address().port}));}
+   catch(error){if(['EADDRNOTAVAIL','EAFNOSUPPORT'].includes(error.code)){t.skip('needs IPv6');return;}throw error;}
+   const at=servers[0].address(),env={LINE_SOURCE_TOKEN:'t',LINE_SOURCE_AUTHORITY:listenerAuthority(at)};
+   await python(`from local_source import open_source as f
+for u in ${JSON.stringify([listenerUrl(at),`http://${ownUrl}:${at.port}`,`http://${otherUrl}:${at.port}`,`http://localhost:${at.port}`])}:f(u+'/lines',5).read()`,env);
+   assert.deepEqual(seen.own.slice(0,2),['t','t'],own.host);
+   assert.equal(seen.own.length+seen.other.length,4);assert.ok(seen.other.length>=1);assert.ok(seen.other.every(x=>x===null),own.host);
+  }finally{for(const server of servers){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}}
+ }
 });
 test('a request with the internal token never goes through a proxy',async()=>{
  const seen={service:[],proxy:[]},start=async name=>{const server=http.createServer((req,res)=>{seen[name].push([req.url,req.headers['x-buscyl-internal']]);res.end('{}');});

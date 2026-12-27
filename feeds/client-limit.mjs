@@ -31,7 +31,8 @@ export function trustedProxies(text = '') {
   return address => net.isIP(address) > 0 && list.check(address, family(address));
 }
 
-export function createClientLimit({ limit = 0, header = '', proxies = '', internalToken = '', now = Date.now } = {}) {
+// The default clock never goes back when the system time changes.
+export function createClientLimit({ limit = 0, header = '', proxies = '', internalToken = '', now = () => performance.now() } = {}) {
   const trusted = trustedProxies(proxies), name = header.toLowerCase(), clients = new Map();
   let window = -1, others = 0;
   if (limit && Boolean(name) !== Boolean(proxies.trim())) throw Error('CLIENT_ADDRESS_HEADER and TRUSTED_PROXY_ADDRESSES must be set together');
@@ -55,13 +56,14 @@ export function createClientLimit({ limit = 0, header = '', proxies = '', intern
   return function admit(req) {
     if (!limit || internal(req)) return;
     const t = now(), current = Math.floor(t / WINDOW_MS);
-    if (current !== window) { window = current; others = 0; clients.clear(); }
+    // Quotas start again only when time advances, whatever the clock.
+    if (current > window) { window = current; others = 0; clients.clear(); }
     const client = network(clientOf(req));
     // Memory is bounded without forgetting anyone within the minute: once the table
     // is full, the clients that do not fit share one quota.
     const known = clients.has(client) || clients.size < MAX_CLIENTS, count = known ? clients.get(client) || 0 : others;
     if (count >= limit) {
-      const seconds = Math.max(1, Math.ceil(((current + 1) * WINDOW_MS - t) / 1000));
+      const seconds = Math.max(1, Math.ceil(((window + 1) * WINDOW_MS - t) / 1000));
       throw Object.assign(Error('client_rate_limited'), { status: 429, code: 'client_rate_limited', retryAfter: String(seconds) });
     }
     if (known) clients.set(client, count + 1); else others++;

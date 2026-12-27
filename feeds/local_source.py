@@ -18,11 +18,9 @@ def _is_service(url):
         target = urlsplit(url)
         if target.scheme != 'http' or (target.port or 80) != where['port']:
             return False
-        own = {ipaddress.ip_address(address.split('%')[0]) for address in where['addresses']}
-        if target.hostname == 'localhost':
-            return any(address.is_loopback for address in own)
-        # Other names are not resolved: use the address in LINE_SOURCE_URL.
-        return ipaddress.ip_address(target.hostname) in own
+        # A name, even localhost, may lead to another listener: only addresses count.
+        host = ipaddress.ip_address(target.hostname)
+        return host in {ipaddress.ip_address(address) for address in where['addresses']}
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
 

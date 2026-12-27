@@ -6,7 +6,6 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { readFile, realpath } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { networkInterfaces } from 'node:os';
 import { spawn } from 'node:child_process';
 import { createSchedulerSupervisor, schedulerProcessGroup } from './feeds/scheduler-supervisor.mjs';
 import { createDemandRT } from './feeds/demand-rt.mjs';
@@ -19,6 +18,7 @@ import { createLineArchives } from './feeds/line-archive.mjs';
 import { createAggregateRT, publishedInputs } from './feeds/aggregate-rt.mjs';
 import { serveStopMetadata } from './feeds/stop-metadata.mjs';
 import { createClientLimit, createInternalToken } from './feeds/client-limit.mjs';
+import { listenerAuthority, listenerUrl } from './feeds/listener.mjs';
 import { createNegativeCache } from './feeds/negative-cache.mjs';
 import { createJsonResponder } from './feeds/json-response.mjs';
 
@@ -82,7 +82,7 @@ export function proxyFetch(proxyUrl) {
 export function createService({getWorkerStatus=()=>({enabled:features().updates,state:'not_started',running:false}),verifiedLinks, baseUrl=process.env.ORIGIN_URL || 'https://jcylits.gmv.com/mobileappgatewayserviceapi/api/', fetchFn=process.env.OUTBOUND_PROXY_URL ? proxyFetch(process.env.OUTBOUND_PROXY_URL) : directFetch, timeout=numeric('ORIGIN_TIMEOUT_MS',10000), ttl={static:numeric('STATIC_TTL_MS',3600000),schedule:numeric('SCHEDULE_TTL_MS',300000),realtime:numeric('REALTIME_TTL_MS',15000)}, staleMs=numeric('STALE_MAX_MS',60000), vehicleRetentionMs=numeric('VEHICLE_RETENTION_MS',90000), maxEntries=numeric('CACHE_MAX_ENTRIES',500), negativeTtlMs=numeric('NEGATIVE_TTL_MS',30000), clientLimit={limit:numeric('CLIENT_MISS_LIMIT_PER_MINUTE',0),header:process.env.CLIENT_ADDRESS_HEADER||'',proxies:process.env.TRUSTED_PROXY_ADDRESSES||''}, internalToken='', now=()=>Date.now(), readLineManifest=readFile, readSnapshotFile=readFile, originBudget=createOriginBudget({directory:process.env.LINE_DATA_DIR || fileURLToPath(new URL('./data/lines/',import.meta.url))})}={}) {
  const enabled=features(), respondData=createJsonResponder();
  const entries=new Map(), inflight=new Map(), vehicles=new Map();
- const missing=createNegativeCache({ttlMs:negativeTtlMs,maxEntries,now}), admitMiss=createClientLimit({...clientLimit,internalToken,now});
+ const missing=createNegativeCache({ttlMs:negativeTtlMs,maxEntries,now}), admitMiss=createClientLimit({...clientLimit,internalToken});
  async function originFetch(url, options, admissionClass) {
   let response;try{response=await originBudget.fetch(url,options,fetchFn,admissionClass);}catch(error){throw markTransientOrigin(error,classifyTransportFailure(error,options?.signal));}
   const data = response.status === 429 ? {} : response.ok ? await response.json() : await response.json().catch(() => ({}));
@@ -339,14 +339,12 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
  if(demandRT)server.on('close',()=>demandRT.stop());
  return server;
 }
-// Where this process listens, for the scheduler to send its token nowhere else.
-const authority=({address,port})=>JSON.stringify({addresses:['0.0.0.0','::'].includes(address)?Object.values(networkInterfaces()).flat().map(x=>x.address):[address],port});
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
  const port=numeric('PORT',3102),internalToken=createInternalToken();
  const supervisor=createSchedulerSupervisor({enabled:features().updates,
    group:schedulerProcessGroup,
    spawn:()=>spawn('python3',[fileURLToPath(new URL(process.env.LINE_STATIC_EDF_ENABLED==='true'?'./feeds/static-deadline-scheduler.py':'./feeds/line-scheduler.py',import.meta.url))],{
-    detached:true,stdio:'inherit',env:{...process.env,LINE_AGGREGATE_ENABLED:String(features().aggregate),LINE_SOURCE_URL:process.env.LINE_SOURCE_URL||`http://127.0.0.1:${port}`,LINE_SOURCE_TOKEN:internalToken,LINE_SOURCE_AUTHORITY:authority(server.address())}})});
+    detached:true,stdio:'inherit',env:{...process.env,LINE_AGGREGATE_ENABLED:String(features().aggregate),LINE_SOURCE_URL:process.env.LINE_SOURCE_URL||listenerUrl(server.address()),LINE_SOURCE_TOKEN:internalToken,LINE_SOURCE_AUTHORITY:listenerAuthority(server.address())}})});
  const server=createService({getWorkerStatus:supervisor.status,internalToken});
  server.listen(port,process.env.HOST||'0.0.0.0',()=>{console.log(`Listening on ${port}`);supervisor.start();});
  let closing=false;
