@@ -51,6 +51,7 @@ Los archivos GTFS solo están disponibles tras configurar y generar los datos. C
 ## Documentación
 
 - [Configuración y referencia de la API](docs/reference.md): parámetros, endpoints y exportación GTFS.
+- [Índice de configuración](docs/configuration.md): todas las variables y sus valores por defecto.
 - [Disponibilidad y caché](docs/operational-availability.md).
 - [Actualización de horarios](docs/static-efficiency.md) y [tiempo real](docs/realtime.md).
 
