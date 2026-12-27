@@ -5,6 +5,7 @@ import { createInferenceTracker } from './inference.mjs';
 import {project,alignStops} from './match-geometry.mjs';
 import {createHash} from 'node:crypto';
 import { makeStopPredictions } from './stop-predictions.mjs';
+import { gtfsService } from './gtfs-time.mjs';
 
 const dateFormatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Madrid', year: 'numeric', month: '2-digit', day: '2-digit' });
 
@@ -218,21 +219,19 @@ export function validateStatic(snapshot, zipOrIndex) {
     if ((route.route_color || '').toUpperCase() !== expected || !/^[0-9A-F]{6}$/i.test(route.route_text_color || '')) throw new Error('GTFS route color mismatch');
   }
   const sourceStops = new Map(snapshot.stops.map(s => [s.iIdParada, s.iIdParada]));
-  const format = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Madrid', year:'numeric', month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', second:'2-digit', hourCycle:'h23' });
-  const serviceDay = Date.parse(`${snapshot.date}T00:00:00Z`);
   const tripIds = new Set(), tripHeadsigns=new Map();
   for (const entry of snapshot.trips) {
     const id = `${entry.trip.iIdExpedicion}@${snapshot.date.replaceAll('-', '')}`, trip = trips.get(id);
-    if (!trip || trip.route_id !== snapshot.line.iIdLinea || trip.shape_id !== entry.trip.iIdLineaTrayecto || trip.service_id !== snapshot.date.replaceAll('-', '')) throw new Error(`GTFS trip mismatch: ${id}`);
+    const service = gtfsService(snapshot.date, Math.min(...entry.arrivals.map(a => Date.parse(a.dtHora))));
+    if (!trip || trip.route_id !== snapshot.line.iIdLinea || trip.shape_id !== entry.trip.iIdLineaTrayecto || trip.service_id !== service.id) throw new Error(`GTFS trip mismatch: ${id}`);
     const sequences = new Set();
     for (const arrival of entry.arrivals) {
       if (!Number.isInteger(arrival.iOrden) || arrival.iOrden < 0 || sequences.has(arrival.iOrden)) throw new Error(`Invalid stop sequence: ${id}`);
       sequences.add(arrival.iOrden);
       const row = times.get(`${id}:${Number(arrival.iOrden) + 1}`), code = sourceStops.get(arrival.iIdParada);
       if (!row || row.stop_id !== code || !stops.has(code)) throw new Error(`GTFS stop mismatch: ${id}`);
-      const parts = Object.fromEntries(format.formatToParts(new Date(arrival.dtHora)).filter(p => p.type !== 'literal').map(p => [p.type, p.value]));
-      const days = Math.round((Date.parse(`${parts.year}-${parts.month}-${parts.day}T00:00:00Z`) - serviceDay) / 86400000);
-      const actual = `${String(Number(parts.hour) + days * 24).padStart(2, '0')}:${parts.minute}:${parts.second}`;
+      const seconds = Math.floor((Date.parse(arrival.dtHora) - service.start) / 1000);
+      const actual = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
       if (row.arrival_time !== actual) throw new Error(`GTFS time mismatch: ${id}`);
     }
     tripIds.add(id);
@@ -593,7 +592,7 @@ export function createLineFeed({ cached, upstream, positionsFor, now, snapshotDi
             const compatible=projections.filter(p=>r.position&&p.progress>=r.position.progress-30&&
               p.progress-r.position.progress<=Math.min(400,40*(at-r.positionAt)/1000+30));
             if(compatible.length===1&&isAssociationCurrent(r.id)){
-              vehicle.trip={routeId:r.lineId,tripId:r.tripId,startDate:r.serviceDate.replaceAll('-','')};
+              vehicle.trip={routeId:r.lineId,tripId:r.tripId,startDate:gtfsService(r.serviceDate,Date.parse(trip.trip.dtHora)).date};
               associations.set(id,r.id);linked.add(id);
             }
           }
@@ -638,7 +637,7 @@ export function createLineFeed({ cached, upstream, positionsFor, now, snapshotDi
       if (path === 'trip-updates') for (const match of data.matches.filter(m => m.association&&isAssociationCurrent(m.association.id))) {
         const candidate = match.candidates[0];
         associations.set(`${match.routeId}:${match.operationalTripId}:${candidate.serviceDate}`,match.association.id);
-        entities.push({ id: `${match.routeId}:${match.operationalTripId}:${candidate.serviceDate}`, tripUpdate: { trip: { tripId: candidate.tripId, routeId: data.lineId, startDate: candidate.serviceDate.replaceAll('-', ''), scheduleRelationship: 0 }, ...(match.association.vehicleId ? {vehicle:{id:match.association.vehicleId}} : {}), stopTimeUpdate: candidate.stops.sort((a,b) => a.sequence - b.sequence).map(stop => { const u = candidate.updates.find(update => update.sequence === stop.sequence); return u ? { stopId: data.checked.stopCodes.get(stop.stopId), stopSequence: stop.sequence, arrival: { time: Math.floor(u.estimated / 1000), delay: Math.round(u.delay) } } : { stopId: data.checked.stopCodes.get(stop.stopId), stopSequence: stop.sequence, scheduleRelationship: 2 /* NO_DATA */ }; }) } });
+        entities.push({ id: `${match.routeId}:${match.operationalTripId}:${candidate.serviceDate}`, tripUpdate: { trip: { tripId: candidate.tripId, routeId: data.lineId, startDate: gtfsService(candidate.serviceDate, candidate.start).date, scheduleRelationship: 0 }, ...(match.association.vehicleId ? {vehicle:{id:match.association.vehicleId}} : {}), stopTimeUpdate: candidate.stops.sort((a,b) => a.sequence - b.sequence).map(stop => { const u = candidate.updates.find(update => update.sequence === stop.sequence); return u ? { stopId: data.checked.stopCodes.get(stop.stopId), stopSequence: stop.sequence, arrival: { time: Math.floor(u.estimated / 1000), delay: Math.round(u.delay) } } : { stopId: data.checked.stopCodes.get(stop.stopId), stopSequence: stop.sequence, scheduleRelationship: 2 /* NO_DATA */ }; }) } });
       }
       res.setAssociations?.(associations);
       const message = { header: { gtfsRealtimeVersion: '2.0', incrementality: 0, timestamp: Math.floor(now() / 1000) }, entity: entities };

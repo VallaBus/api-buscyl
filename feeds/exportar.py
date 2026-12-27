@@ -26,10 +26,19 @@ def agency_name(operator):
    if value and not any(unicodedata.category(c).startswith('C') for c in value):return value
  raise ValueError('Missing agency name')
 
+def service_start(date, zone):
+ """Instant where GTFS seconds are zero: noon minus 12 h, not midnight.
+
+ They differ on the days clocks change. Keep in step with gtfs-time.mjs.
+ """
+ noon=datetime.datetime.combine(date,datetime.time(12),zone).astimezone(datetime.timezone.utc)
+ return noon-datetime.timedelta(hours=12)
+
 def tables(data):
  date=datetime.date.fromisoformat(data['date']); service=date.strftime('%Y%m%d'); files={}
  def table(name,cols,rows):
   b=io.StringIO(newline='');w=csv.writer(b,lineterminator='\n');w.writerow(cols);w.writerows(rows);files[name]=b.getvalue()
+ services={service:service}; previous=date-datetime.timedelta(days=1)
  zone=ZoneInfo('Europe/Madrid');line=data['line']; agency=data['operator']; stops=data['stops']; trips=data['trips'];
  if not trips:raise ValueError('No trips')
  stop_ids={s['iIdParada'] for s in stops}; trip_ids=set(); shape_ids=set(); shapes=[]; times=[]; rows=[]
@@ -37,12 +46,18 @@ def tables(data):
   t=x['trip']; tid=t['iIdExpedicion']; rid=t['iIdLineaTrayecto']; shape=x['shape']; arrivals=x['arrivals']
   if tid in trip_ids or not shape or not arrivals:raise ValueError('duplicate or empty trip data')
   trip_ids.add(tid); last=-1
-  for a in sorted(arrivals,key=lambda a:a['iOrden']):
+  ordered=sorted(arrivals,key=lambda a:a['iOrden'])
+  instants=[datetime.datetime.fromisoformat(a['dtHora'].replace('Z','+00:00')).astimezone(datetime.timezone.utc) for a in ordered]
+  trip_service,start=service,service_start(date,zone)
+  if instants[0]<start and instants[0].astimezone(zone).date()==date:
+   # First hour of the October change: it belongs to the previous service day.
+   trip_service,start=service+'-previous',service_start(previous,zone);services[trip_service]=previous.strftime('%Y%m%d')
+  for a,at in zip(ordered,instants):
    if a['iIdParada'] not in stop_ids:raise ValueError('unknown stop')
-   dt=datetime.datetime.fromisoformat(a['dtHora'].replace('Z','+00:00')).astimezone(zone); seconds=(dt.date()-date).days*86400+dt.hour*3600+dt.minute*60+dt.second
+   seconds=(at-start)//datetime.timedelta(seconds=1)
    if seconds<0 or seconds<last:raise ValueError('nonmonotonic or previous-day time')
    last=seconds;h,rem=divmod(seconds,3600);m,s=divmod(rem,60); clock=f'{h:02}:{m:02}:{s:02}';times.append([tid,clock,clock,a['iIdParada'],a['iOrden']+1])
-  rows.append([line['iIdLinea'],service,tid,rid])
+  rows.append([line['iIdLinea'],trip_service,tid,rid])
   if rid not in shape_ids:
    shapes.extend([[rid,p['dLat'],p['dLong'],n] for n,p in enumerate(shape,1)]);shape_ids.add(rid)
  table('agency.txt',['agency_id','agency_name','agency_url','agency_timezone'],[[agency['iIdOperator'],agency_name(agency),agency.get('sUrl') or 'https://www.jcyl.es','Europe/Madrid']])
@@ -52,7 +67,7 @@ def tables(data):
  table('trips.txt',['route_id','service_id','trip_id','shape_id'],rows)
  table('stop_times.txt',['trip_id','arrival_time','departure_time','stop_id','stop_sequence'],times)
  table('shapes.txt',['shape_id','shape_pt_lat','shape_pt_lon','shape_pt_sequence'],shapes)
- table('calendar_dates.txt',['service_id','date','exception_type'],[[service,service,1]])
+ table('calendar_dates.txt',['service_id','date','exception_type'],[[name,day,1] for name,day in services.items()])
  return files, (len(trips),len(times),len(shapes))
 
 def export(data,output):
