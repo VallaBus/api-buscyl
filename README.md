@@ -23,6 +23,10 @@ curl http://localhost:3102/v1/health
 
 Puedes consultar la API directamente, sin configurar un proxy. Respeta las condiciones del proveedor y los límites de consultas. Sin una selección de líneas no se ejecuta ningún trabajador en segundo plano.
 
+### Antes de publicarla en Internet
+
+Por defecto la API solo es accesible desde el propio equipo (`BIND_ADDRESS=127.0.0.1`) y no pide autenticación. Cualquiera que pueda acceder a ella puede gastar el presupuesto diario de consultas al proveedor y dejar sin servicio al resto. Si la expones, hazlo detrás de un proxy inverso con control de acceso y límite de peticiones, y configura `LINE_RT_DEMAND_TOKEN` para proteger las solicitudes de tiempo real.
+
 ### Seleccionar líneas para GTFS
 
 La única configuración necesaria para activar la actualización y exportación automática es elegir las líneas en `.env`. Consulta `/v1/lines` para encontrar sus UUID; por ejemplo, busca las líneas metropolitanas de Valladolid y copia los identificadores que te interesen:
