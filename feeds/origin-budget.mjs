@@ -115,7 +115,11 @@ export async function unblockOrigin(directory) {
   if(ledger.blocked) atomic(file,{...ledger,blocked:false});
   fs.rmSync(marker,{force:true}); // The scheduler's own pause for the same rejection.
   return changed;
- } finally {lock.stdin.end();}
+ } finally {
+  // The lock is free only when its holder has ended.
+  const released=new Promise(resolve=>lock.exitCode!==null||lock.signalCode!==null?resolve():lock.once('exit',resolve));
+  lock.stdin.end();await released;
+ }
 }
 export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR || './data/lines',
  now=Date.now, sleep=ms=>new Promise(r=>setTimeout(r,ms))}={}) {
