@@ -22,7 +22,7 @@ async function withService(settings,run){
   bytes:bytes.length,sha256:digest,tables:{},inputs:{dateFrom:'2026-12-24',dateTo:'2026-12-25',lineGenerations:{[line]:generation}}}));
  await writeFile(path.join(aggregate,'current.json'),JSON.stringify({generationId:'12345678901234567890'}));
  await writeFile(path.join(lineDirectory,'gtfs-static.zip'),bytes);
- await writeFile(path.join(lineDirectory,'manifest.json'),JSON.stringify({lineId:line,routeIds:['00000000-0000-4000-8000-000000000002']}));
+ await writeFile(path.join(lineDirectory,'manifest.json'),JSON.stringify({lineId:line,routeIds:['00000000-0000-4000-8000-000000000002'],zipSha256:settings.LINE_SHA}));
  await symlink(path.join('generations',generation),path.join(directory,line,'current'));
  Object.assign(process.env,{LINE_DATA_DIR:directory,LINE_LIST_JSON:JSON.stringify([{lineId:line}]),LINE_AGGREGATE_ENABLED:'true',LINE_AGGREGATE_RT_ENABLED:'false',...settings});
  const server=createService({now:()=>Date.parse(settings.NOW??'2026-12-24T12:00:00Z'),originBudget:idleBudget});
@@ -63,6 +63,18 @@ test('a line archive changed in place, with the same size and date, is downloade
   await writeFile(lineZip,other);await utimes(lineZip,atime,mtime);
   const changed=await fetch(route,{headers:{'if-none-match':etag}});
   assert.equal(changed.status,200);assert.equal(await changed.text(),other);assert.notEqual(changed.headers.get('etag'),etag);
+ });
+});
+test('a line archive that does not match its manifest is not served',async()=>{
+ await withService({LINE_SHA:digest},async (base,{lineZip})=>{
+  const route=`${base}/v1/gtfs/lines/${line}/gtfs-static.zip`,known={headers:{'if-none-match':`"${digest}"`}};
+  const good=await fetch(route);assert.equal(good.status,200);assert.equal(await good.text(),bytes);
+  assert.equal((await fetch(route,known)).status,304);
+  for(const wrong of [bytes.toUpperCase(),bytes.slice(0,-1),''])for(const options of [{},known]){
+   await writeFile(lineZip,wrong);const answer=await fetch(route,options);
+   assert.equal(answer.status,503);assert.equal(answer.headers.get('etag'),null);assert.equal((await answer.json()).error,'line_unavailable');
+  }
+  await writeFile(lineZip,bytes);assert.equal((await fetch(route,known)).status,304);
  });
 });
 test('304 answers have no body headers and keep the coverage of the archive',async()=>{

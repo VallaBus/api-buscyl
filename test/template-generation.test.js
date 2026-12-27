@@ -1,4 +1,4 @@
-import {test} from 'node:test';
+import {createHash} from 'node:crypto';import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtemp, rm, readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -77,6 +77,7 @@ test('validated initial generation equals exact, and later contradiction repairs
     const manifest=JSON.parse(await readFile(path.join(repaired,'manifest.json'),'utf8'));
     assert.equal(arrivalsCount,15);
     assert.equal(manifest.templateQuarantine.length,1);
+    assert.equal(manifest.zipSha256,createHash('sha256').update(await readFile(path.join(repaired,'gtfs-static.zip'))).digest('hex'));
     assert.equal(manifest.templateMetrics.repairRequests,6);
     await generate('changed-exact');
     await compare('repaired','changed-exact');

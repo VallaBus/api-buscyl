@@ -168,7 +168,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    const feed = createLineFeed({ cached, upstream, positionsFor, now, inferenceMode, inferenceOptions, routes: manifest.routeIds, responseCacheMs: 15000, receptionTimestamp: false, verifiedLinks:links, minStops, minSpanSeconds:numeric('LINE_MATCH_MIN_SPAN_SECONDS',60), snapshotDir: directory, staticZip: path.join(directory, 'gtfs-static.zip'),
     readSourceFile:readSnapshotFile,maxAgeMs: numeric('LINE_REALTIME_MAX_AGE_MS', 90000), maxDelay: numeric('LINE_MAX_DELAY_SECONDS', 1200), margin: numeric('LINE_MATCH_MARGIN_SECONDS', 180), maxSpread: numeric('LINE_MAX_SPREAD_SECONDS', 600), distanceTolerance: numeric('LINE_DISTANCE_TOLERANCE_METRES', 800), realtimeSampling });
    if (lineFeeds.size >= 64) lineFeeds.delete(lineFeeds.keys().next().value);
-   const entry={feed,directory};lineFeeds.set(key,entry);return entry;
+   const entry={feed,directory,zipSha256:manifest.zipSha256};lineFeeds.set(key,entry);return entry;
   })();
   pendingLineFeeds.set(key,pending);
   try{return await pending;}finally{if(pendingLineFeeds.get(key)===pending)pendingLineFeeds.delete(key);}
@@ -281,12 +281,14 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
      if(match[2]==='diagnostics')return respond(200,demandRT.status());
      return demandRT.serve(req,res,match[2],respond,match[1]);
     }
-    const {feed, directory} = await getLineFeed(match[1]);
+    const {feed, directory, zipSha256} = await getLineFeed(match[1]);
     if (match[2] !== 'gtfs-static.zip') return feed.serve(req, res, match[2]);
     const file = path.join(directory, 'gtfs-static.zip');
     // The tag is the content itself, never its date, size or generation name.
     const bytes = await readFile(file);
-    const etag = `"${createHash('sha256').update(bytes).digest('hex')}"`;
+    const digest = createHash('sha256').update(bytes).digest('hex'), etag = `"${digest}"`;
+    // Generations made before this field existed have nothing to compare with.
+    if (zipSha256 !== undefined && zipSha256 !== digest) throw Error('line_archive_corrupt');
     const headers = {etag,'cache-control':'no-cache'};
     if (matchesEtag(req.headers['if-none-match'], etag)) { res.writeHead(304, headers); return res.end(); }
     res.writeHead(200, {...headers,'content-type':'application/zip','content-length':bytes.length});
