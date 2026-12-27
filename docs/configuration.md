@@ -129,6 +129,7 @@ Detalle en [política estática](static-efficiency.md#política-estática) y [pl
 | `LINE_SNAPSHOT_REUSE_SECONDS` | `604800` | Antigüedad máxima de las llegadas reutilizadas |
 | `LINE_LIST_REFRESH_MODE` | `rolling` | `rolling` o `all` |
 | `LINE_LIST_REFRESH_INTERVAL_DAYS` | `7` | Rotación de las listas de viajes |
+| `LINE_LIST_REUSE_SECONDS` | El intervalo de listas | Antigüedad máxima de las listas reutilizadas |
 | `LINE_LIST_EXTRA_REFRESH_PER_ROUTE` | `3` | Listas adicionales por variante al detectar cambios |
 
 Compose no pasa al contenedor las siguientes, pensadas para ejecutar el generador directamente:
@@ -136,7 +137,6 @@ Compose no pasa al contenedor las siguientes, pensadas para ejecutar el generado
 | Variable | Por defecto | Función |
 | --- | --- | --- |
 | `LINE_TEMPLATE_MODE` | `exact` | Solo se usa si no se define `LINE_STATIC_MODE` |
-| `LINE_LIST_REUSE_SECONDS` | El intervalo de listas | Antigüedad máxima de las listas reutilizadas |
 | `LINE_TOPOLOGY_CACHE_SECONDS` | `3600` | Vigencia de la topología en disco |
 | `LINE_SOURCE_CACHE_DIR` | `.source-cache` en los datos | Directorio de esa caché |
 | `LINE_PRUNE_MIN_AGE_SECONDS` | `3600` | Antigüedad mínima para borrar generaciones anteriores |
@@ -155,7 +155,7 @@ Desactivadas por defecto. Lea la sección correspondiente antes de activarlas.
 | `LINE_STATIC_DATE_WORK_ENABLED` | `false` | [Trabajo por fechas](static-efficiency.md#trabajo-por-fechas-y-ensamblado-local-experimental-no-es-un-planificador-desatendido) |
 | `LINE_STATIC_EDF_ENABLED` | `false` | [Coordinación EDF](static-efficiency.md#coordinación-edf-con-cohorte-común-experimental-no-activada) |
 | `LINE_STATIC_EDF_TOPOLOGY_NIGHT_CACHE_ENABLED` | `false` | Caché nocturna de topología de EDF |
-| `ORIGIN_STATIC_RATE_ENABLED` | `false` | Consultas estáticas en modo `rate` |
+| `ORIGIN_STATIC_RATE_ENABLED` | `false` | En modo `rate`, permite que la generación de horarios use el [presupuesto compartido](realtime.md#limitador-opcional-por-tasa-sostenida-sin-corte-diario) con el tiempo real |
 | `ORIGIN_STATIC_RATE_START_HOUR`, `ORIGIN_STATIC_RATE_END_HOUR` | `0`, `6` | Ventana horaria de esas consultas |
 | `LINE_STATIC_EDF_ADAPTIVE_ENABLED` | `false` | [Horario adaptativo](static-efficiency.md#horario-adaptativo-de-madrid-opcional-desactivado-por-defecto) |
 | `LINE_STATIC_EDF_ADAPTIVE_POLICY_IDENTITY`, `LINE_STATIC_EDF_ADAPTIVE_NOT_BEFORE`, `LINE_STATIC_EDF_RECOVERY_DATE` | Vacío | Identidad, fecha de inicio y recuperación del horario adaptativo |
