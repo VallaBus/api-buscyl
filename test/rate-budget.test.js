@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,rm,readFile,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {tmpdir} from 'node:os';
-import {createOriginBudget,resetAt} from '../feeds/origin-budget.mjs';
+import {createOriginBudget} from '../feeds/origin-budget.mjs';
 const base=Date.parse('2026-03-28T12:00Z');
 const url=name=>'https://example.test/mobileappgatewayserviceapi/api/'+name;
 const reply=(status=200,headers={})=>({status,ok:status===200,headers:new Headers(headers)});

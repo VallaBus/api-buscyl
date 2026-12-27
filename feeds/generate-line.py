@@ -967,7 +967,6 @@ def generate(args):
                 tid = entry['trip']['iIdExpedicion']
                 if tid not in affected:
                     continue
-                route = entry['trip']['iIdLineaTrayecto']
                 arrivals = get(args.base_url, 'arrivals', {'organizationAppId': operator_id,
                     'serviceJourneyAppId': tid, 'date': date})
                 if not isinstance(arrivals, list) or not arrivals:

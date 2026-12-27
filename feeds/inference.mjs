@@ -1,5 +1,4 @@
 // Inference state is deliberately separate from timetable hypotheses.
-const median=a=>{const b=[...a].sort((x,y)=>x-y);return b.length%2?b[(b.length-1)/2]:(b[b.length/2-1]+b[b.length/2])/2;};
 export function createInferenceTracker({
   maxScore=300,maxSpread=180,minMargin=180,maxPositionError=400,
   minDistanceStops=2,minRoundSeconds=15,maxAgeMs=90000,maxSkewMs=30000
