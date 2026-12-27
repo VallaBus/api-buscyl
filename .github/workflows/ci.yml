@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# The provider must never receive a request from CI: tests and image run with
+# loopback only, and its name resolves to this machine.
+env:
+  ORIGIN_HOST: jcylits.gmv.com
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.23.0
+          cache: npm
+      - uses: actions/setup-python@v7
+        with:
+          python-version: 3.14.11
+      - run: npm ci
+      - name: Block the real origin
+        run: |
+          echo "127.0.0.1 $ORIGIN_HOST" | sudo tee -a /etc/hosts
+          grep -q "https://$ORIGIN_HOST/" src.js
+          test "$(getent ahosts "$ORIGIN_HOST" | awk '{print $1}' | sort -u)" = 127.0.0.1
+      - name: Test without network
+        run: |
+          cat > "$RUNNER_TEMP/offline.sh" <<'EOF'
+          set -eu
+          ip link set lo up
+          test "$(ip -o link show | wc -l)" = 1
+          test -z "$(ip route show table main)"
+          exec sudo -u "$1" env "PATH=$2" npm test
+          EOF
+          sudo unshare --net sh "$RUNNER_TEMP/offline.sh" "$USER" "$PATH"
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker compose config --quiet
+      - run: docker build -t api-buscyl .
+      # Without a line selection the service makes no origin requests on its own.
+      - name: Check that the image starts
+        run: |
+          docker run -d --init --name api --network none --add-host "$ORIGIN_HOST:127.0.0.1" api-buscyl
+          docker exec api node -e '
+            const {networkInterfaces} = require("node:os");
+            if (Object.keys(networkInterfaces()).some(name => name !== "lo")) throw Error("The container has a network");
+            const check = left => fetch("http://127.0.0.1:3102/v1/health").then(async r => {
+              if (!r.ok) throw Error("HTTP " + r.status);
+              console.log(await r.text());
+            }).catch(error => { if (!left) throw error; setTimeout(check, 1000, left - 1); });
+            check(20);'
+      - if: failure()
+        run: docker logs api
