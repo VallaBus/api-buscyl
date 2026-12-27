@@ -132,6 +132,12 @@ Al ofrecer una versión modificada del servicio por red, facilite a los usuarios
 
 ### Agency display names and offline presentation-only updates
 
+Los horarios se cuentan desde el mediodía menos 12 horas, como exige GTFS. Por
+eso, los dos días al año en que cambia la hora, `stop_times.txt` puede no
+coincidir con la hora local. En el cambio de octubre, los viajes que salen entre
+las 00:00 y las 00:59 pertenecen al día de servicio anterior y usan un servicio
+propio, con el sufijo `-previous`.
+
 Static exports keep the source operator identifier as `agency_id`, while
 `agency_name` prefers the actual official operator name (`sOperator`) over the
 concession label (`sName`). Missing names fall back to the source label and then
