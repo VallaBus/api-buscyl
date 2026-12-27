@@ -34,11 +34,24 @@ def service_start(date, zone):
  noon=datetime.datetime.combine(date,datetime.time(12),zone).astimezone(datetime.timezone.utc)
  return noon-datetime.timedelta(hours=12)
 
+def service_for(date, departure, zone):
+ """Service day of a trip listed on `date`: suffix of its ID, its date and its start.
+
+ In October, a trip leaving in the first hour of the day is before the start of
+ its service day, so GTFS needs it on the previous one. A departure on an earlier
+ day is an error. Keep in step with gtfsService in gtfs-time.mjs.
+ """
+ if departure.astimezone(zone).date()<date:raise ValueError('nonmonotonic or previous-day time')
+ start=service_start(date,zone)
+ if departure>=start:return '',date,start
+ previous=date-datetime.timedelta(days=1)
+ return '-previous',previous,service_start(previous,zone)
+
 def tables(data):
  date=datetime.date.fromisoformat(data['date']); service=date.strftime('%Y%m%d'); files={}
  def table(name,cols,rows):
   b=io.StringIO(newline='');w=csv.writer(b,lineterminator='\n');w.writerow(cols);w.writerows(rows);files[name]=b.getvalue()
- services={service:service}; previous=date-datetime.timedelta(days=1)
+ services={service:service}
  zone=ZoneInfo('Europe/Madrid');line=data['line']; agency=data['operator']; stops=data['stops']; trips=data['trips'];
  if not trips:raise ValueError('No trips')
  stop_ids={s['iIdParada'] for s in stops}; trip_ids=set(); shape_ids=set(); shapes=[]; times=[]; rows=[]
@@ -48,10 +61,8 @@ def tables(data):
   trip_ids.add(tid); last=-1
   ordered=sorted(arrivals,key=lambda a:a['iOrden'])
   instants=[datetime.datetime.fromisoformat(a['dtHora'].replace('Z','+00:00')).astimezone(datetime.timezone.utc) for a in ordered]
-  trip_service,start=service,service_start(date,zone)
-  if instants[0]<start and instants[0].astimezone(zone).date()==date:
-   # First hour of the October change: it belongs to the previous service day.
-   trip_service,start=service+'-previous',service_start(previous,zone);services[trip_service]=previous.strftime('%Y%m%d')
+  suffix,trip_date,start=service_for(date,instants[0],zone)
+  trip_service=service+suffix;services[trip_service]=trip_date.strftime('%Y%m%d')
   for a,at in zip(ordered,instants):
    if a['iIdParada'] not in stop_ids:raise ValueError('unknown stop')
    seconds=(at-start)//datetime.timedelta(seconds=1)

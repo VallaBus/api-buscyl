@@ -33,6 +33,7 @@ async function fixture(dir){
   const files={
     'routes.txt':'route_id,route_color,route_text_color\nline,112233,FFFFFF\n',
     'trips.txt':'route_id,service_id,trip_id,shape_id\nline,20300101,trip@20300101,variant\n',
+    'calendar_dates.txt':'service_id,date,exception_type\n20300101,20300101,1\n',
     'stops.txt':'stop_id,stop_name,stop_lat,stop_lon\n'+stops.map(s=>s.iIdParada+',x,'+s.dLat+',-3').join('\n')+'\n',
     'stop_times.txt':'trip_id,arrival_time,departure_time,stop_id,stop_sequence\n'+stops.map((s,i)=>
       'trip@20300101,11:'+['05','10','15','30'][i]+':00,11:'+['05','10','15','30'][i]+':00,'+s.iIdParada+','+(i+1)).join('\n')+'\n'};

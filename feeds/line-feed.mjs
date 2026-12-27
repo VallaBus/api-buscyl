@@ -201,16 +201,21 @@ export function readStaticStopIds(zip) {
   return ids;
 }
 export function indexStatic(zip) {
-  const files = unzip(zip, ['trips.txt', 'stop_times.txt', 'stops.txt', 'routes.txt']);
+  const files = unzip(zip, ['trips.txt', 'stop_times.txt', 'stops.txt', 'routes.txt', 'calendar_dates.txt']);
   const routes = csv(files['routes.txt']);
   const trips = new Map(csv(files['trips.txt']).map(t => [t.trip_id, t]));
   const times = new Map();
   for (const row of csv(files['stop_times.txt'])) times.set(`${row.trip_id}:${row.stop_sequence}`, row);
   const stops = new Map(csv(files['stops.txt']).map(s => [s.stop_id, s]));
-  return { routes, trips, times, stops };
+  const services = new Map();
+  for (const { service_id, date, exception_type } of csv(files['calendar_dates.txt'])) {
+    if (!services.has(service_id)) services.set(service_id, []);
+    services.get(service_id).push(`${date}:${exception_type}`);
+  }
+  return { routes, trips, times, stops, services };
 }
 export function validateStatic(snapshot, zipOrIndex) {
-  const { routes, trips, times, stops } = Buffer.isBuffer(zipOrIndex) ? indexStatic(zipOrIndex) : zipOrIndex;
+  const { routes, trips, times, stops, services } = Buffer.isBuffer(zipOrIndex) ? indexStatic(zipOrIndex) : zipOrIndex;
   const route = routes.find(item => item.route_id === snapshot.line.iIdLinea);
   if (!route) throw new Error('GTFS route missing');
   const color = snapshot.line.iColor;
@@ -224,6 +229,7 @@ export function validateStatic(snapshot, zipOrIndex) {
     const id = `${entry.trip.iIdExpedicion}@${snapshot.date.replaceAll('-', '')}`, trip = trips.get(id);
     const service = gtfsService(snapshot.date, Math.min(...entry.arrivals.map(a => Date.parse(a.dtHora))));
     if (!trip || trip.route_id !== snapshot.line.iIdLinea || trip.shape_id !== entry.trip.iIdLineaTrayecto || trip.service_id !== service.id) throw new Error(`GTFS trip mismatch: ${id}`);
+    if (services.get(service.id)?.join() !== `${service.date}:1`) throw new Error(`GTFS service date mismatch: ${id}`);
     const sequences = new Set();
     for (const arrival of entry.arrivals) {
       if (!Number.isInteger(arrival.iOrden) || arrival.iOrden < 0 || sequences.has(arrival.iOrden)) throw new Error(`Invalid stop sequence: ${id}`);

@@ -61,6 +61,41 @@ test('the first hour of the October change belongs to the previous service day',
  assert.equal(gtfsService('2030-10-27',Date.parse('2030-10-26T23:00:00Z')).date,'20301027');
 });
 
+test('Python and JavaScript give the same service day to any departure',async()=>{
+ const dates=['2027-03-27','2027-03-28','2027-03-29','2027-10-30','2027-10-31','2027-11-01','2028-03-26','2028-10-29','2028-02-29','2027-01-01'];
+ const cases=dates.flatMap(date=>Array.from({length:12*31},(_,i)=>[date,new Date(Date.parse(date+'T00:00:00Z')+(i-60)*300000-1000*(i%2)).toISOString()]));
+ const code=`import sys,json,datetime as d
+sys.path.insert(0,'feeds')
+from exportar import service_for
+from zoneinfo import ZoneInfo
+out=[]
+for date,at in json.load(open(sys.argv[1])):
+ try:
+  suffix,day,start=service_for(d.date.fromisoformat(date),d.datetime.fromisoformat(at.replace('Z','+00:00')),ZoneInfo('Europe/Madrid'))
+  out.append([date.replace('-','')+suffix,day.strftime('%Y%m%d'),round(start.timestamp()*1000)])
+ except ValueError:out.append(None)
+print(json.dumps(out))`;
+ const directory=await mkdtemp(path.join(tmpdir(),'rule-'));
+ try{
+  const file=path.join(directory,'cases.json');await writeFile(file,JSON.stringify(cases));
+  const python=JSON.parse((await run('python3',['-c',code,file],{maxBuffer:4194304})).stdout);
+  const js=cases.map(([date,at])=>{try{const s=gtfsService(date,Date.parse(at));return [s.id,s.date,s.start];}catch{return null;}});
+  assert.deepEqual(js,python);
+  const kinds=js.map(x=>x===null?'refused':x[0].endsWith('-previous')?'previous':'same');
+  for(const kind of ['refused','previous','same'])assert.ok(kinds.includes(kind),kind);
+ }finally{await rm(directory,{recursive:true,force:true});}
+});
+
+test('a service on another date, on several or cancelled is not accepted',()=>{
+ const at='2030-10-26T22:10:00Z',end='2030-10-26T22:20:00Z',id='trip@20301027';
+ const snapshot={date:'2030-10-27',line:{iIdLinea:'line',iColor:0x224466},stops,trips:[{trip:{iIdExpedicion:'trip',iIdLineaTrayecto:'route'},arrivals:[at,end].map((dtHora,iOrden)=>({iIdParada:stops[iOrden].iIdParada,iOrden,dtHora}))}]};
+ const index=days=>({routes:[{route_id:'line',route_color:'224466',route_text_color:'FFFFFF'}],stops:new Map(stops.map(s=>[s.iIdParada,s])),
+  trips:new Map([[id,{trip_id:id,route_id:'line',shape_id:'route',service_id:'20301027-previous'}]]),
+  times:new Map([[id+':1',{stop_id:'a',arrival_time:'24:10:00'}],[id+':2',{stop_id:'b',arrival_time:'24:20:00'}]]),services:new Map(days&&[['20301027-previous',days]])});
+ validateStatic(snapshot,index(['20301026:1']));
+ for(const wrong of [null,['20301027:1'],['20301026:2'],['20301026:1','20301027:1']])assert.throws(()=>validateStatic(snapshot,index(wrong)),/service date mismatch/,String(wrong));
+});
+
 test('the other days keep their local clock times',async()=>{
  assert.deepEqual(await read('2030-01-01','2030-01-01T22:55:00Z','2030-01-01T23:10:00Z'),['20300101','23:55:00','24:10:00']);
  assert.deepEqual(await read('2030-07-01','2030-06-30T22:00:00Z','2030-07-01T10:00:00Z'),['20300701','00:00:00','12:00:00']);
