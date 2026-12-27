@@ -6,6 +6,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { createReadStream, readFileSync } from 'node:fs';
 import path from 'node:path';
+import { networkInterfaces } from 'node:os';
 import { spawn } from 'node:child_process';
 import { createSchedulerSupervisor, schedulerProcessGroup } from './feeds/scheduler-supervisor.mjs';
 import { createDemandRT } from './feeds/demand-rt.mjs';
@@ -32,6 +33,8 @@ const specs = {
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // The compatible API checks the parameters of known origin routes like /v1.
 const routeNames = new Map(Object.entries(specs).map(([name, [route]]) => [route, name]));
+// Queries of one resource by its ID: only for these is a 404 remembered.
+const singleResource = new Set(['geometry','arrivals','estimations']);
 const numeric = (name, fallback) => { const v=process.env[name]; if(v===undefined)return fallback; if(!/^\d+$/.test(v) || !Number.isSafeInteger(Number(v))) throw Error(`Invalid ${name}`); return Number(v); };
 // Keep the complete body within the same ledger reservation; never follow
 // redirects (every origin attempt must be separately budgeted).
@@ -213,7 +216,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    // Only what reaches the origin may tell two cache entries apart: a GET body does not.
    if(name)try{u.search=new URLSearchParams(validate(name,u.searchParams,{dateTime:true}).p).toString();}catch(error){return respond(400,{error:error.message});}
    const key=path==='estimations'?'estimations:'+u.searchParams.get('routePointAppId'):JSON.stringify([expected,path,u.search,canonical]);
-   try {const result=await cached(key,kind,async()=>{admitMiss(req);const url=new URL(path,baseUrl.endsWith('/')?baseUrl:baseUrl+'/');url.search=u.search;const response=await originFetch(url,{method:expected,headers:expected==='POST'?{'content-type':'application/json'}:{},body:expected==='POST'?body:undefined,signal:AbortSignal.timeout(timeout)});const data=await response.json();if(!response.ok){const err=Error('origin_http_error');err.status=response.status;err.data=data;err.retryAfter=response.headers?.get?.('retry-after');throw err;}return data;},{rememberMissing:!post});res.setHeader('X-Cache-Status',result.meta.cache);res.setHeader('X-Received-At',result.meta.receivedAt);return respond(200,result.data);} catch(e){if(e.status===429&&e.code?.startsWith('origin_static_')){res.setHeader('X-Origin-Admission','static_wait');if(e.retryAfter)res.setHeader('Retry-After',e.retryAfter);return respond(429,{error:e.code,retryAt:e.resetAt});}if(e.code==='origin_circuit_open'){res.setHeader('X-Origin-Budget','cooldown');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code});}if(e.status===429&&e.retryAfter)res.setHeader('Retry-After',e.retryAfter);if(e.code?.startsWith('origin_') && e.status===503 && e.code!=='origin_budget_exhausted' && e.code!=='origin_access_blocked'){res.setHeader('X-Origin-Budget','unavailable');return respond(503,{error:e.code});}if(e.code==='origin_access_blocked'){return respond(403,{error:e.code});}if(e.code==='origin_budget_exhausted'){res.setHeader('X-Origin-Budget','exhausted');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code,resetAt:e.resetAt});}if(e.status)return respond(e.status,e.data || {error:e.code || e.message,...(e.code==='origin_rate_limited'&&e.resetAt?{retryAt:e.resetAt}:{})});return respond(502,{error:'origin_unavailable'});}
+   try {const result=await cached(key,kind,async()=>{admitMiss(req);const url=new URL(path,baseUrl.endsWith('/')?baseUrl:baseUrl+'/');url.search=u.search;const response=await originFetch(url,{method:expected,headers:expected==='POST'?{'content-type':'application/json'}:{},body:expected==='POST'?body:undefined,signal:AbortSignal.timeout(timeout)});const data=await response.json();if(!response.ok){const err=Error('origin_http_error');err.status=response.status;err.data=data;err.retryAfter=response.headers?.get?.('retry-after');throw err;}return data;},{rememberMissing:singleResource.has(name)});res.setHeader('X-Cache-Status',result.meta.cache);res.setHeader('X-Received-At',result.meta.receivedAt);return respond(200,result.data);} catch(e){if(e.status===429&&e.code?.startsWith('origin_static_')){res.setHeader('X-Origin-Admission','static_wait');if(e.retryAfter)res.setHeader('Retry-After',e.retryAfter);return respond(429,{error:e.code,retryAt:e.resetAt});}if(e.code==='origin_circuit_open'){res.setHeader('X-Origin-Budget','cooldown');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code});}if(e.status===429&&e.retryAfter)res.setHeader('Retry-After',e.retryAfter);if(e.code?.startsWith('origin_') && e.status===503 && e.code!=='origin_budget_exhausted' && e.code!=='origin_access_blocked'){res.setHeader('X-Origin-Budget','unavailable');return respond(503,{error:e.code});}if(e.code==='origin_access_blocked'){return respond(403,{error:e.code});}if(e.code==='origin_budget_exhausted'){res.setHeader('X-Origin-Budget','exhausted');res.setHeader('X-Origin-Reset',e.resetAt);return respond(503,{error:e.code,resetAt:e.resetAt});}if(e.status)return respond(e.status,e.data || {error:e.code || e.message,...(e.code==='origin_rate_limited'&&e.resetAt?{retryAt:e.resetAt}:{})});return respond(502,{error:'origin_unavailable'});}
   }
   // Preserve the generic line-feed URL used by existing clients.
   if (u.pathname.startsWith('/experimental/lines/')) u.pathname = u.pathname.replace('/experimental/lines/', '/gtfs/lines/');
@@ -310,7 +313,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
    const selected={},observations={};for(const [key,value] of vehicles){if(!sorted.includes(value.route))continue;(selected[value.route]??=[]).push(value.vehicle);observations[key]={lastReceivedAt:new Date(value.lastSeen).toISOString(),confirmedInResponse:present.has(key)&&result.meta.cache!=='stale'};}
    return respond(200,{data:selected,meta:{...result.meta,positionMeasuredAt:null,coverage:'unknown',filter:'local',vehicles:observations}});}
    const checked=validate(name,u.searchParams); if(!checked)return respond(404,{error:'not_found'}); const {spec,p}=checked;
-   const result=await cached(name==='estimations'?'estimations:'+p.routePointAppId:name+':'+JSON.stringify(p),spec[2],()=>{admitMiss(req);return upstream(spec[0],p);},{rememberMissing:true}); return respond(200,result);
+   const result=await cached(name==='estimations'?'estimations:'+p.routePointAppId:name+':'+JSON.stringify(p),spec[2],()=>{admitMiss(req);return upstream(spec[0],p);},{rememberMissing:singleResource.has(name)}); return respond(200,result);
   } catch(e) {if(e.message.startsWith('Invalid '))return respond(400,{error:e.message});
    if(e.code==='client_rate_limited'){res.setHeader('Retry-After',e.retryAfter);return respond(429,{error:e.code});}
    console.error('Origin request failed:',e.message);
@@ -335,12 +338,14 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
  if(demandRT)server.on('close',()=>demandRT.stop());
  return server;
 }
+// Where this process listens, for the scheduler to send its token nowhere else.
+const authority=({address,port})=>JSON.stringify({addresses:['0.0.0.0','::'].includes(address)?Object.values(networkInterfaces()).flat().map(x=>x.address):[address],port});
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
  const port=numeric('PORT',3102),internalToken=createInternalToken();
  const supervisor=createSchedulerSupervisor({enabled:features().updates,
    group:schedulerProcessGroup,
    spawn:()=>spawn('python3',[fileURLToPath(new URL(process.env.LINE_STATIC_EDF_ENABLED==='true'?'./feeds/static-deadline-scheduler.py':'./feeds/line-scheduler.py',import.meta.url))],{
-    detached:true,stdio:'inherit',env:{...process.env,LINE_AGGREGATE_ENABLED:String(features().aggregate),LINE_SOURCE_URL:process.env.LINE_SOURCE_URL||`http://127.0.0.1:${port}`,LINE_SOURCE_TOKEN:internalToken}})});
+    detached:true,stdio:'inherit',env:{...process.env,LINE_AGGREGATE_ENABLED:String(features().aggregate),LINE_SOURCE_URL:process.env.LINE_SOURCE_URL||`http://127.0.0.1:${port}`,LINE_SOURCE_TOKEN:internalToken,LINE_SOURCE_AUTHORITY:authority(server.address())}})});
  const server=createService({getWorkerStatus:supervisor.status,internalToken});
  server.listen(port,process.env.HOST||'0.0.0.0',()=>{console.log(`Listening on ${port}`);supervisor.start();});
  let closing=false;

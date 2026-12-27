@@ -1,5 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import {spawn} from 'node:child_process';
 import {existsSync} from 'node:fs';
 import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
@@ -60,6 +61,16 @@ test('only the internal token exempts a client, not a local address',()=>{
  assert.equal(denied(noToken,request('127.0.0.1',{'x-buscyl-internal':''})),false);assert.equal(denied(noToken,request('127.0.0.1',{'x-buscyl-internal':''})),true);
 });
 
+test('a client over the limit does not get a new quota when many others arrive',()=>{
+ let clock=0;const admit=createClientLimit({limit:2,now:()=>clock}),via=n=>denied(admit,request(`10.${n>>16&255}.${n>>8&255}.${n&255}`));
+ for(const expected of [false,false,true])assert.equal(via(0),expected);
+ assert.equal(via(1),false);
+ for(let n=2;n<10000;n++)assert.equal(via(n),false);
+ // The table is full: nobody is forgotten and the rest share one quota.
+ for(const [n,expected] of [[10000,false],[10001,false],[10002,true],[10000,true],[0,true],[1,false],[1,true],[9999,false]])assert.equal(via(n),expected,String(n));
+ clock=60000;assert.equal(via(10002),false);assert.equal(via(0),false);
+});
+
 test('the limit starts again each minute',()=>{
  let clock=59000;const admit=createClientLimit({limit:1,now:()=>clock}),req=request('192.0.2.1');
  admit(req);assert.throws(()=>admit(req),error=>error.retryAfter==='1');clock=60000;admit(req);
@@ -81,12 +92,34 @@ test('the limit counts requests that would reach the origin, on every route',asy
  });
 });
 
-test('the generators identify themselves only to the local service',async()=>{
- const code="import sys;sys.path.insert(0,'feeds')\nfrom local_source import identified as f\nfor u in ('http://127.0.0.1:3102/lines','http://example.org/lines','http://127.0.0.1.example.org/x'):\n r=f(u);print(isinstance(r,str) or dict(r.unredirected_hdrs))";
- const run=env=>new Promise((resolve,reject)=>{let text='';const child=spawn('python3',['-c',code],{env:{PATH:process.env.PATH,...env},stdio:['ignore','pipe','inherit']});
-  child.stdout.on('data',chunk=>{text+=chunk;});child.on('error',reject);child.on('close',()=>resolve(text.trim().split('\n')));});
- assert.deepEqual(await run({LINE_SOURCE_TOKEN:'t'}),["{'X-buscyl-internal': 't'}",'True','True']);
- assert.deepEqual(await run({}),['True','True','True']);
+const python=(code,env)=>new Promise((resolve,reject)=>{
+ let text='';const child=spawn('python3',['-c',"import sys;sys.path.insert(0,'feeds')\n"+code],{env:{PATH:process.env.PATH,...env},stdio:['ignore','pipe','inherit']});
+ child.stdout.on('data',chunk=>{text+=chunk;});child.on('error',reject);child.on('close',()=>resolve(text.trim()));
+});
+test('the generators identify themselves only where the service listens',async()=>{
+ const sent=async(authority,urls,token='t')=>JSON.parse(await python(`import json
+from local_source import identified as f
+print(json.dumps([not isinstance(f(u),str) and dict(f(u).unredirected_hdrs)=={'X-buscyl-internal':'t'} for u in ${JSON.stringify(urls)}]))`,
+  {LINE_SOURCE_TOKEN:token,...(authority&&{LINE_SOURCE_AUTHORITY:JSON.stringify(authority)})}));
+ const own=['http://127.0.0.1:3102/lines','http://localhost:3102/lines','http://[::1]:3102/lines','http://192.0.2.10:3102/lines'];
+ const other=['http://127.0.0.1:3103/lines','http://192.0.2.11:3102/lines','http://192.0.2.10/lines','https://192.0.2.10:3102/lines','http://example.org:3102/lines','http://127.0.0.1.example.org:3102/x','http://192.0.2.10@example.org:3102/x'];
+ const every={addresses:['127.0.0.1','::1','192.0.2.10','fe80::1%eth0'],port:3102};
+ assert.deepEqual(await sent(every,own),[true,true,true,true]);
+ assert.deepEqual(await sent(every,other),other.map(()=>false));
+ assert.deepEqual(await sent({addresses:['192.0.2.10'],port:3102},own),[false,false,false,true]); // HOST=192.0.2.10
+ for(const [authority,token] of [[every,''],[null,'t'],[{port:3102},'t']])assert.deepEqual(await sent(authority,own,token),[false,false,false,false]);
+});
+test('a request with the internal token never goes through a proxy',async()=>{
+ const seen={service:[],proxy:[]},start=async name=>{const server=http.createServer((req,res)=>{seen[name].push([req.url,req.headers['x-buscyl-internal']]);res.end('{}');});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));return server;};
+ const service=await start('service'),proxy=await start('proxy'),{port}=service.address();
+ try{
+  const env={LINE_SOURCE_TOKEN:'t',LINE_SOURCE_AUTHORITY:JSON.stringify({addresses:['127.0.0.1'],port}),http_proxy:'http://127.0.0.1:'+proxy.address().port};
+  await python(`from local_source import open_source as f
+f('http://127.0.0.1:${port}/lines',5).read()
+f('http://other.example/lines',5).read()`,env);
+  assert.deepEqual(seen.service,[['/lines','t']]);assert.deepEqual(seen.proxy,[['http://other.example/lines',undefined]]);
+ }finally{for(const server of [service,proxy]){server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}}
 });
 
 test('the negative cache is bounded, forgets expired entries and keeps no error objects',()=>{
@@ -96,7 +129,7 @@ test('the negative cache is bounded, forgets expired entries and keeps no error 
  assert.equal(cache.size,3);assert.equal(cache.get('k1'),null);
  const first=cache.get('k4'),second=cache.get('k4');
  assert.deepEqual(first.data,{i:4});assert.equal(first.status,404);assert.notEqual(first,second);assert.notEqual(first.data,second.data);
- cache.remember('big',absent({text:'x'.repeat(5000)}));assert.equal(cache.get('big').status,404);assert.equal(cache.get('big').data,undefined);
+ cache.remember('big',absent({text:'x'.repeat(5000)}));assert.equal(cache.get('big'),null); // never answered with a different body
  cache.remember('other',Object.assign(Error('x'),{status:500}));assert.equal(cache.get('other'),null);
  clock=100;cache.get('unrelated');assert.equal(cache.size,0);
 });
@@ -132,6 +165,20 @@ test('a 404 to a query of several resources is not remembered',async()=>{
   await batch();await batch();assert.equal(calls,2);
   const v1=()=>fetch(`${base}/v1/positions?routeIds=${stop(1)},${stop(2)}`);
   await v1();await v1();assert.equal(calls,4);
+ });
+});
+
+test('only a 404 to one resource by its ID is remembered, and only with its whole body',async()=>{
+ let calls=0,body={};
+ await withService({fetchFn:async()=>{calls++;return reply(body,404);}},async base=>{
+  const twice=async route=>{const before=calls;const answers=[];for(let i=0;i<2;i++){const r=await fetch(base+route);assert.equal(r.status,route.startsWith('/v1/')?502:404,route);answers.push(await r.text());}assert.equal(answers[0],answers[1]);return calls-before;};
+  const of=(n,date='2026-12-24')=>({one:[`geometry?routeAppId=${stop(n)}`,`arrivals?organizationAppId=1&serviceJourneyAppId=${stop(n)}&date=${date}`,`estimations?routePointAppId=${stop(n)}`],
+   many:['lines','routes','stops','routeStops','operators','version',`trips?organizationAppId=1&routeAppId=${stop(n)}&date=${date}`]});
+  for(const route of of(1).one)assert.equal(await twice('/v1/'+route),1,route);
+  for(const route of of(1).many)assert.equal(await twice('/v1/'+route),2,route);
+  for(const [route,times] of [[`cartography/routeCoordinates?routeAppId=${stop(2)}`,1],[`estimations?routePointAppId=${stop(2)}`,1],['topology/lines',2],['time/zeroTime',2],['timetable/routes?x=1',2],['cartography/coordinates',2]])assert.equal(await twice(compatible+route),times,route);
+  body={text:'x'.repeat(5000)};
+  assert.equal(await twice(compatible+`estimations?routePointAppId=${stop(3)}`),2);
  });
 });
 
