@@ -118,6 +118,7 @@ def main():
         return json.loads(path.read_text(encoding='utf8')) if path.exists() else {}
     with open(directory / '.scheduler.lock', 'w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        warned = False
         while True:
             now = dt.datetime.now(ZONE)
             today = now.date().isoformat()
@@ -137,9 +138,15 @@ def main():
                 resolution=read_state(selection_status)
                 same=resolution.get('selection')==selected and resolution.get('date')==today
                 attempted_at=resolution.get('attemptedAt')
+                elapsed=time.time()-attempted_at if isinstance(attempted_at,(int,float)) else None
+                # The clock went back: admit nothing until it reaches the last attempt again.
+                reversed_clock=elapsed is not None and elapsed<0
+                if reversed_clock and not warned:
+                    print('Line selection waits: the clock is behind its last attempt',file=sys.stderr,flush=True)
+                warned=reversed_clock
                 # One success per day; a failed or interrupted attempt waits like a failed line.
-                settled=same and (resolution.get('status')=='resolved' or
-                    isinstance(attempted_at,(int,float)) and 0<=time.time()-attempted_at<SELECTION_RETRY_SECONDS)
+                settled=reversed_clock or same and (resolution.get('status')=='resolved' or
+                    elapsed is not None and elapsed<SELECTION_RETRY_SECONDS)
                 if not settled and time.time()>=max(cooldown,budget_until) and not blocked_file.exists():
                     # Persist attempt before network I/O, so a crash also respects the pause.
                     resolution={'selection':selected,'date':today,'status':'attempted','attemptedAt':time.time()}
