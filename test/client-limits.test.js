@@ -38,6 +38,14 @@ test('a client address header counts only when a trusted proxy sends it',()=>{
  assert.equal(via('172.16.0.9','not-an-address'),false);assert.equal(via('172.16.0.9'),true);
 });
 
+test('the addresses of one IPv6 /64 share the limit',()=>{
+ const admit=createClientLimit({limit:1,now:()=>0}),via=address=>denied(admit,request(address));
+ assert.equal(via('2001:db8:1:1::1'),false);
+ for(const same of ['2001:db8:1:1::2','2001:0DB8:0001:0001:a:b:c:d','2001:db8:1:1:ffff::'])assert.equal(via(same),true,same);
+ for(const other of ['2001:db8:1:2::1','2001:db8::1:1:0:0:1','fe80::1%eth0','::1','64:ff9b:1::192.0.2.1','192.0.2.1','::ffff:192.0.2.2'])assert.equal(via(other),false,other);
+ assert.equal(via('fe80::2%eth1'),true);assert.equal(via('192.0.2.2'),true);assert.equal(via('192.0.2.3'),false);
+});
+
 test('invalid proxy settings stop the start',()=>{
  for(const text of ['proxy','10.0.0.1/33','10.0.0.0/8/1','10.0.0.0/','::/129'])assert.throws(()=>trustedProxies(text),/TRUSTED_PROXY_ADDRESSES/,text);
  for(const options of [{header:'x-real-ip'},{proxies:'10.0.0.1'}])assert.throws(()=>createClientLimit({limit:1,...options}),/must be set together/);
@@ -103,6 +111,17 @@ test('an origin 404 is remembered briefly and does not open the circuit for othe
   assert.equal(budget.status().cooldownReason,null);
   assert.equal((await fetch(base+'/v1/lines')).status,200);
   const before=calls;clock+=1001;await missing(1);assert.equal(calls,before+1);
+ });
+});
+
+test('a 404 keeps the original answer whichever interface asked first',async()=>{
+ let calls=0;const detail={detail:'original'};
+ await withService({fetchFn:async()=>{calls++;return reply(detail,404);}},async base=>{
+  for(const [n,routes] of [[1,['/v1/',compatible]],[2,[compatible,'/v1/']]]){
+   const answers=[];for(const route of routes)answers.push(await fetch(`${base}${route}estimations?routePointAppId=${stop(n)}`));
+   const original=answers[routes.indexOf(compatible)];
+   assert.equal(original.status,404);assert.deepEqual(await original.json(),detail);assert.equal(calls,n);
+  }
  });
 });
 

@@ -126,7 +126,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
   const remaining=deadline===undefined?timeout:Math.min(timeout,Math.ceil(deadline-now()));
   if(!(remaining>0))throw markTransientOrigin(Error('demand_expired'),'queue');
   const response=await originFetch(url,{method:body?'POST':'GET',headers:body?{'content-type':'application/json'}:{},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(remaining)},admissionClass);
-  if(!response.ok) { const error = Error(`origin_http_${response.status}`); error.status = response.status;
+  if(!response.ok) { const error = Error(`origin_http_${response.status}`); error.status = response.status; error.data = await response.json(); // both interfaces share the entry of a stop
    error.retryAfter = response.headers?.get?.('retry-after'); throw markTransientOrigin(error,response.status===429||response.status>=500&&response.status<=599?'http':null); } return response.json();
  }
  function validate(name, query){

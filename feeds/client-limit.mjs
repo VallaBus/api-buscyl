@@ -9,6 +9,15 @@ export const createInternalToken = () => randomBytes(32).toString('hex');
 const plain = address => String(address || '').trim().replace(/^::ffff:(?=\d+\.)/i, '');
 const family = address => 'ipv' + net.isIP(address);
 
+// One IPv6 connection usually gets a whole /64, so its addresses count together.
+function network(address) {
+  if (net.isIP(address) !== 6) return address;
+  const [head, tail] = address.split('%')[0].split('::'), groups = text => text ? text.split(':') : [];
+  const first = groups(head), last = groups(tail), width = last.length + (tail?.includes('.') ? 1 : 0);
+  if (tail !== undefined) first.push(...Array(8 - first.length - width).fill('0'), ...last);
+  return first.slice(0, 4).map(x => parseInt(x, 16).toString(16)).join(':') + '::/64';
+}
+
 // Comma-separated addresses or CIDR ranges.
 export function trustedProxies(text = '') {
   const list = new net.BlockList();
@@ -47,7 +56,7 @@ export function createClientLimit({ limit = 0, header = '', proxies = '', intern
     if (!limit || internal(req)) return;
     const t = now(), current = Math.floor(t / WINDOW_MS);
     if (current !== window) { window = current; clients.clear(); }
-    const client = clientOf(req), count = clients.get(client) || 0;
+    const client = network(clientOf(req)), count = clients.get(client) || 0;
     if (count >= limit) {
       const seconds = Math.max(1, Math.ceil(((current + 1) * WINDOW_MS - t) / 1000));
       throw Object.assign(Error('client_rate_limited'), { status: 429, code: 'client_rate_limited', retryAfter: String(seconds) });
