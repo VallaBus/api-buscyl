@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {createHash,randomBytes} from 'node:crypto';
-import {mkdtemp,open,rm,symlink,writeFile} from 'node:fs/promises';
+import {appendFile,mkdtemp,open,readdir,readlink,rm,symlink,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {createLineArchives} from '../feeds/line-archive.mjs';
@@ -24,6 +24,9 @@ async function download(url,headers={}){
  for await(const chunk of response.body??[])digest.update(chunk);
  return {status:response.status,etag:response.headers.get('etag'),digest:`"${digest.digest('hex')}"`};
 }
+// Linux only: how many descriptors of this process point to an archive.
+const held=async()=>(await Promise.all((await readdir('/proc/self/fd')).map(fd=>readlink('/proc/self/fd/'+fd).catch(()=>'')))).filter(x=>x.endsWith('0.zip')).length;
+async function until(ready){for(let i=0;i<1000;i++){if(await ready())return;await new Promise(resolve=>setTimeout(resolve,5));}assert.fail('timed out');}
 async function growth(work){
  globalThis.gc?.();const start=process.memoryUsage().arrayBuffers;let peak=start;
  const timer=setInterval(()=>{peak=Math.max(peak,process.memoryUsage().arrayBuffers);},1);
@@ -78,6 +81,44 @@ test('an archive changed while it is sent never arrives complete',async()=>{
   assert.equal(after.status,200);assert.equal(after.digest,after.etag);assert.notEqual(after.etag,etag);
  });
 });
+test('a change right after the verification is never answered with the old digest',async()=>{
+ let change=async()=>{};
+ await withArchives({files:1,size:2000,onVerified:()=>change()},async({base,made:[{file,etag}]})=>{
+  const swap=async()=>{await writeFile(file,randomBytes(2000));};
+  change=swap;let answer=await download(base+'0',{'if-none-match':etag});
+  assert.equal(answer.status,503,'first verification');assert.equal(answer.etag,null);
+  change=async()=>{};const current=(await download(base+'0')).etag;
+  assert.equal((await download(base+'0',{'if-none-match':current})).status,304);
+  change=swap;answer=await download(base+'0',{'if-none-match':current});
+  assert.equal(answer.status,503,'remembered digest');assert.equal(answer.etag,null);
+  assert.equal((await download(base+'0')).status,503,'full download');
+ });
+});
+test('a file that grows is never read past its validated size',async()=>{
+ let hashed=0,sent=0,grow=true;const once=file=>async()=>{if(grow){grow=false;await appendFile(file,randomBytes(4*MiB));}};let more=async()=>{};
+ await withArchives({files:1,size:MiB,maxBytes:MiB,onHashChunk:async(_,c)=>{hashed+=c.length;await more();},onServeChunk:async c=>{sent+=c.length;await more();}},async({base,made:[{file}]})=>{
+  more=once(file);
+  assert.equal((await download(base+'0')).status,503);assert.equal(hashed,MiB);
+  const bytes=randomBytes(MiB);await writeFile(file,bytes);assert.equal((await download(base+'0',{'if-none-match':`"${sha(bytes)}"`})).status,304);
+  grow=true;hashed=sent=0;
+  await assert.rejects(download(base+'0'));assert.equal(hashed,0);assert.equal(sent,MiB);
+ });
+});
+test('clients waiting for a shared verification hold no descriptors',{skip:process.platform!=='linux'},async()=>{
+ let release;const gate=new Promise(resolve=>{release=resolve;});let arrived=0;
+ await withArchives({files:1,size:2000,onHashChunk:()=>gate},async({base,archives,made})=>{
+  const {serve}=archives;archives.serve=(...a)=>{arrived++;return serve(...a);};
+  const leaving=Array.from({length:16},()=>new AbortController());
+  const gone=leaving.map(c=>fetch(base+'0',{signal:c.signal}).catch(()=>null)),staying=Array.from({length:16},()=>download(base+'0'));
+  try{
+   await until(()=>arrived===32&&archives.status().verifying===1);await new Promise(resolve=>setTimeout(resolve,50));
+   assert.equal(await held(),1,'only the verification');
+   for(const c of leaving)c.abort();await Promise.all(gone);assert.equal(await held(),1);
+  }finally{release();}
+  for(const r of await Promise.all(staying))assert.deepEqual([r.status,r.digest],[200,made[0].etag]);
+  await until(async()=>!await held());
+ });
+});
 test('too large, linked or mismatching archives are refused, also when already verified',async()=>{
  await withArchives({files:2,size:2000,maxBytes:2000,shas:{1:'0'.repeat(64)}},async({base,made,dir})=>{
   for(let i=0;i<2;i++)assert.equal((await download(base+'1',{'if-none-match':made[1].etag})).status,503);
@@ -90,11 +131,6 @@ test('clients that leave early do not leak open files or slots',async()=>{
  await withArchives({files:1,size:16*MiB},async({base,archives,made})=>{
   for(let i=0;i<10;i++){const c=new AbortController(),r=await fetch(base+'0',{signal:c.signal});await r.body.getReader().read();c.abort();}
   assert.equal((await download(base+'0')).digest,made[0].etag);assert.equal(archives.status().verifying,0);
-  if(process.platform==='linux'){
-   const {readdir,readlink}=await import('node:fs/promises');
-   const held=async()=>(await Promise.all((await readdir('/proc/self/fd')).map(fd=>readlink('/proc/self/fd/'+fd).catch(()=>'')))).filter(x=>x.endsWith('0.zip')).length;
-   for(let i=0;i<200&&await held();i++)await new Promise(resolve=>setTimeout(resolve,5));
-   assert.equal(await held(),0);
-  }
+  if(process.platform==='linux')await until(async()=>!await held());
  });
 });
