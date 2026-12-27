@@ -53,8 +53,10 @@ class StaticCheckpointTests(unittest.TestCase):
         with self.assertRaises(ValueError):c.validate_list('2026-12-27','route',[trip],instant)
         # Valid trip starting after midnight belongs to preceding service day.
         t2=dict(trip,dtHora='2026-12-26T00:01:00Z');r2=[dict(rows[0],dtHora=t2['dtHora']),rows[1]];self.assertTrue(c.validate_arrivals(day,t2,r2,stops,instant))
-        # UTC-monotone but backwards local GTFS during DST fallback is not cached.
+        # Local clocks go back in October while the trip does not.
         td=dict(trip,dtHora='2026-10-25T00:50:00Z',dtHoraLlegada='2026-10-25T01:10:00Z');rd=[dict(rows[0],dtHora=td['dtHora']),dict(rows[1],dtHora=td['dtHoraLlegada'])]
-        with self.assertRaises(ValueError):c.validate_arrivals('2026-10-25',td,rd,stops,instant)
+        for service in ('2026-10-24','2026-10-25'):self.assertTrue(c.validate_arrivals(service,td,rd,stops,instant))
+        back=dict(td,dtHora=td['dtHoraLlegada'],dtHoraLlegada=td['dtHora'])
+        with self.assertRaises(ValueError):c.validate_arrivals('2026-10-25',back,[dict(rows[0],dtHora=back['dtHora']),dict(rows[1],dtHora=back['dtHoraLlegada'])],stops,instant)
 
 if __name__=='__main__':unittest.main()
