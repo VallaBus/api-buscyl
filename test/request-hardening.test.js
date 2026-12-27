@@ -15,6 +15,7 @@ const delay=()=>new Promise(r=>setTimeout(r,40));
 async function withService(options,run){
  const directory=await mkdtemp(path.join(tmpdir(),'hardening-'));
  const budget=createOriginBudget({directory,env:{ORIGIN_MIN_INTERVAL_MS:'0'}});
+ await budget.start(); // its counters are empty until then
  const app=createService({originBudget:budget,...options});
  await new Promise((r,j)=>{app.once('error',j);app.listen(0,'127.0.0.1',r);});
  try{return await run('http://127.0.0.1:'+app.address().port,app.address().port,budget);}
