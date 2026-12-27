@@ -76,6 +76,8 @@ Las rutas admiten el prefijo `/v1`. Las consultas siguientes utilizan GET; las r
 
 `date` usa YYYY-MM-DD; la interfaz compatible admite también una hora ISO 8601 y la reenvía tal cual. La interfaz compatible, bajo `/mobileappgatewayserviceapi/api/`, conserva los cuerpos del origen y añade `X-Cache-Status` y `X-Received-At`. Expone las rutas de topología, cartografía, horarios, estimaciones, posiciones e incidencias compatibles; posiciones e incidencias usan POST JSON de consulta. En las rutas con equivalente en `/v1` se exigen y validan los mismos parámetros, y los demás se ignoran.
 
+Las respuestas JSON de datos del origen a partir de 16 KB se envían comprimidas a los clientes que lo indican con `Accept-Encoding: gzip`; por ejemplo, `/v1/routeStops` pasa de unos 10 MB a 1 MB. Se conservan preparadas hasta 48 MB. Si hay dos compresiones en marcha o falla una, se responde sin comprimir. Un cliente que excluye la respuesta sin comprimir (`identity;q=0`) la recibe siempre en gzip, aunque sea pequeña; si en ese momento no es posible, recibe un 503 con `Retry-After`, y si tampoco acepta gzip, un 406. Con `curl`, use `--compressed`.
+
 ### Disponibilidad y tiempo real
 
 El ZIP consolidado incluye `feed_info.txt`, con el editor y las fechas que cubre, tengan o no servicio. Los ZIP por línea no lo llevan. `feed_version` cambia cuando cambian los datos, incluidos los nombres de los operadores, o las fechas cubiertas. En una instalación propia, indique su editor con `GTFS_PUBLISHER_NAME`, `GTFS_PUBLISHER_URL` y `GTFS_CONTACT_URL` (URL completas); se aplican en la siguiente generación. Con una URL no válida no se publica un agregado nuevo: se conserva el anterior y el motivo figura en `/v1/gtfs/aggregate/status`. Los operadores figuran en `agency.txt`.
