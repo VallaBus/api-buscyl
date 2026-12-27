@@ -7,8 +7,10 @@ const LARGE = 16384;
 // The complete catalogs of both APIs, plain and compressed, take about 32 MB.
 const MAX_BYTES = 48 * 1024 * 1024;
 
-export function acceptsGzip(header) {
-  if (typeof header !== 'string') return false;
+// Best encoding for an Accept-Encoding header, and whether the plain text would
+// also do. `gzip: false, plain: false` means that the client accepts neither.
+export function negotiate(header) {
+  if (typeof header !== 'string') return { gzip: false, plain: true };
   const weights = new Map(
     header.split(',').map((item) => {
       const [name, ...parameters] = item.trim().toLowerCase().split(/\s*;\s*/);
@@ -18,8 +20,10 @@ export function acceptsGzip(header) {
     }),
   );
   const weight = weights.get('gzip') ?? weights.get('x-gzip') ?? weights.get('*') ?? 0;
+  // The plain text is acceptable unless excluded, by its name or by "*".
+  const plain = (weights.get('identity') ?? weights.get('*') ?? 1) > 0;
   // A client may accept gzip and still prefer the plain text.
-  return weight > 0 && weight >= (weights.get('identity') ?? 0);
+  return { gzip: weight > 0 && (!plain || weight >= (weights.get('identity') ?? 0)), plain };
 }
 
 // Answers cached origin data. Large catalogs are serialized, and compressed in
@@ -91,15 +95,26 @@ export function createJsonResponder({
     })();
     return entry.pending;
   }
+  function refuse(res, status, error) {
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(JSON.stringify({ error }));
+  }
   async function respond(req, res, data, meta) {
+    const { gzip, plain } = negotiate(req.headers['accept-encoding']);
+    res.appendHeader('Vary', 'Accept-Encoding');
+    if (!gzip && !plain) return refuse(res, 406, 'encoding_not_acceptable');
     const entry = prepare(data, meta);
     let body = entry.body;
-    if (body.length >= LARGE) {
-      res.appendHeader('Vary', 'Accept-Encoding');
-      const packed = acceptsGzip(req.headers['accept-encoding']) ? await pack(entry) : null;
+    // The plain text is the way out of a small answer, a busy service or a
+    // failure, but only for clients that accept it.
+    if (gzip && (body.length >= LARGE || !plain)) {
+      const packed = await pack(entry);
       if (packed) {
         body = packed;
         res.setHeader('Content-Encoding', 'gzip');
+      } else if (!plain) {
+        res.setHeader('Retry-After', '1');
+        return refuse(res, 503, 'compression_unavailable');
       }
     }
     res.writeHead(200, {

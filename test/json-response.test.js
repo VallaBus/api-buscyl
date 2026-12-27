@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import {gunzipSync} from 'node:zlib';
 import {createService} from '../src.js';
-import {acceptsGzip,createJsonResponder} from '../feeds/json-response.mjs';
+import {createJsonResponder,negotiate} from '../feeds/json-response.mjs';
 
 const compatible='/mobileappgatewayserviceapi/api/topology/lines';
 const rows=n=>Array.from({length:n},(_,i)=>({iIdLinea:`línea-${i}`,sDenominacion:'VALLADOLID – ARROYO'}));
@@ -75,8 +75,13 @@ test('a large answer is serialized once for all its readers',async()=>{
  });
 });
 test('Accept-Encoding preferences are respected',()=>{
- for(const value of ['gzip','GZIP','br, gzip;q=0.5','*','x-gzip','gzip ; q=1','gzip;q=0.001','identity;q=0.5, gzip','identity;q=0, *','deflate,gzip;foo=bar'])assert.equal(acceptsGzip(value),true,value);
- for(const value of [undefined,'','identity','br','gzip;q=0','gzip; q=0.0, *','*;q=0','gzip;q=','gzip;q=x','gzip;q=2','gzip;q=-1','identity, gzip;q=0.5','gzipped'])assert.equal(acceptsGzip(value),false,String(value));
+ for(const value of ['gzip','GZIP','br, gzip;q=0.5','*','x-gzip','gzip ; q=1','gzip;q=0.001','identity;q=0.5, gzip','identity;q=0, *','deflate,gzip;foo=bar'])assert.equal(negotiate(value).gzip,true,value);
+ for(const value of [undefined,'','identity','br','gzip;q=0','gzip; q=0.0, *','*;q=0','gzip;q=','gzip;q=x','gzip;q=2','gzip;q=-1','identity, gzip;q=0.5','gzipped'])assert.equal(negotiate(value).gzip,false,String(value));
+ // The plain text is acceptable unless it is excluded.
+ for(const value of [undefined,'','br','gzip','*','gzip;q=0','identity;q=0.001, *;q=0','identity, gzip;q=0'])assert.equal(negotiate(value).plain,true,String(value));
+ for(const value of ['identity;q=0','*;q=0','gzip, *;q=0','gzip, identity;q=0','identity;q=0, *','br, identity;q=0'])assert.equal(negotiate(value).plain,false,value);
+ // Any accepted gzip is better than an excluded plain text.
+ assert.deepEqual(negotiate('gzip;q=0.1, identity;q=0'),{gzip:true,plain:false});
 });
 test('the negotiated encoding is the one sent',async()=>{
  await withOrigin(async port=>{
@@ -95,6 +100,34 @@ function call(respond,data,meta,accept='gzip'){
  const res={appendHeader(k,v){headers[k.toLowerCase()]=v;},setHeader(k,v){headers[k.toLowerCase()]=v;},writeHead(status,more){answer.status=status;Object.assign(headers,more);},end(body){answer.body=body;}};
  return respond({headers:{'accept-encoding':accept}},res,data,meta).then(()=>({...answer,gzip:headers['content-encoding']==='gzip'}));
 }
+test('a client that excludes the plain text never gets it',async()=>{
+ await withOrigin(async(port,origin)=>{
+  for(const size of [1,500])for(const path of ['/v1/lines',compatible]){
+   origin.rows=rows(size);
+   for(const accept of ['gzip, identity;q=0','gzip, *;q=0','identity;q=0, *']){
+    const answer=await get(port,path,{'accept-encoding':accept});
+    assert.equal(answer.status,200);assert.equal(answer.gzip,true,`${size} ${accept}`);assert.match(answer.headers.vary,/accept-encoding/i);
+   }
+   for(const accept of ['identity;q=0','br, identity;q=0','*;q=0','gzip;q=0, identity;q=0']){
+    const answer=await get(port,path,{'accept-encoding':accept});
+    assert.equal(answer.status,406,accept);assert.equal(answer.json.error,'encoding_not_acceptable');
+   }
+  }
+ });
+});
+test('without compression, a client that excludes the plain text is asked to retry',async()=>{
+ const strict='gzip, identity;q=0',release=[];
+ const busy=createJsonResponder({maxCompressions:1,compress:()=>new Promise(resolve=>release.push(()=>resolve(Buffer.from('zip'))))});
+ const waiting=call(busy,big(1));
+ for(const data of [big(2),{small:true}]){
+  const refused=await call(busy,data,undefined,strict);
+  assert.equal(refused.status,503);assert.equal(refused.gzip,false);assert.equal(refused.headers['retry-after'],'1');assert.deepEqual(JSON.parse(refused.body),{error:'compression_unavailable'});
+ }
+ release[0]();assert.equal((await waiting).gzip,true);
+ let calls=0;const failing=createJsonResponder({compress:async()=>{if(++calls===1)throw Error('zlib');return Buffer.from('zip');}});
+ const {error}=console;console.error=()=>{};let first;try{first=await call(failing,big(3),undefined,strict);}finally{console.error=error;}
+ assert.equal(first.status,503);assert.equal((await call(failing,big(3),undefined,strict)).gzip,true);
+});
 test('a compression failure answers with plain JSON and is not remembered',async()=>{
  let calls=0;const respond=createJsonResponder({compress:async body=>{if(++calls===1)throw Error('zlib');return body.subarray(0,10);}}),data=big(1);
  const {error}=console;console.error=()=>{};let first;try{first=await call(respond,data);}finally{console.error=error;}
