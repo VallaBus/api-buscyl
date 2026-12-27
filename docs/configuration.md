@@ -62,6 +62,9 @@ Detalle en [selección de líneas y exportación](reference.md#selección-de-lí
 | `LINE_LIST_JSON`, `LINE_CATALOG_FILE` | Vacío | Alternativas anteriores; no se combinan con `LINE_SELECTION` |
 | `LINE_UPDATES_ENABLED` | Activado con selección | Actualización diaria |
 | `LINE_AGGREGATE_ENABLED` | Activado con selección | ZIP consolidado |
+| `GTFS_PUBLISHER_NAME` | `API Buscyl (no oficial)` | Editor que figura en `feed_info.txt` del ZIP consolidado |
+| `GTFS_PUBLISHER_URL` | La página de este proyecto | URL completa del editor |
+| `GTFS_CONTACT_URL` | Las incidencias de este proyecto | URL completa de contacto |
 | `LINE_STOP_METADATA_ENABLED` | `false` | Municipio de cada parada |
 | `LINE_UPDATE_HOUR` | `3` | Hora de la actualización, en Madrid |
 | `LINE_UPDATE_DAYS` | `31` | Días que abarca el GTFS |
