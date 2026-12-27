@@ -3,8 +3,9 @@ import http from 'node:http';
 import https from 'node:https';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { readFile, realpath, stat } from 'node:fs/promises';
-import { createReadStream, readFileSync } from 'node:fs';
+import { readFile, realpath } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createSchedulerSupervisor, schedulerProcessGroup } from './feeds/scheduler-supervisor.mjs';
@@ -283,16 +284,13 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
     const {feed, directory} = await getLineFeed(match[1]);
     if (match[2] !== 'gtfs-static.zip') return feed.serve(req, res, match[2]);
     const file = path.join(directory, 'gtfs-static.zip');
-    const info = await stat(file);
-    // Published generations are immutable, so directory and file identify the bytes.
-    const etag = `"${path.basename(directory)}-${info.size}-${Math.trunc(info.mtimeMs)}"`;
+    // The tag is the content itself, never its date, size or generation name.
+    const bytes = await readFile(file);
+    const etag = `"${createHash('sha256').update(bytes).digest('hex')}"`;
     const headers = {etag,'cache-control':'no-cache'};
     if (matchesEtag(req.headers['if-none-match'], etag)) { res.writeHead(304, headers); return res.end(); }
-    res.writeHead(200, {...headers,'content-type':'application/zip','content-length':info.size});
-    const stream = createReadStream(file);
-    stream.on('error', () => res.destroy());
-    res.on('close', () => stream.destroy());
-    return stream.pipe(res);
+    res.writeHead(200, {...headers,'content-type':'application/zip','content-length':bytes.length});
+    return res.end(bytes);
    } catch (error) { return respond(error.code === 'ENOENT' ? 404 : 503, {error:'line_unavailable'}); }
   }
   if(req.method!=='GET')return respond(405,{error:'method_not_allowed'}); if(u.pathname==='/health')return respond(200,{status:'ok',version:API_VERSION});

@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {mkdir,mkdtemp,rm,symlink,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,rm,stat,symlink,utimes,writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {createService} from '../src.js';
@@ -25,10 +25,10 @@ async function withService(settings,run){
  await writeFile(path.join(lineDirectory,'manifest.json'),JSON.stringify({lineId:line,routeIds:['00000000-0000-4000-8000-000000000002']}));
  await symlink(path.join('generations',generation),path.join(directory,line,'current'));
  Object.assign(process.env,{LINE_DATA_DIR:directory,LINE_LIST_JSON:JSON.stringify([{lineId:line}]),LINE_AGGREGATE_ENABLED:'true',LINE_AGGREGATE_RT_ENABLED:'false',...settings});
- const server=createService({now:()=>Date.parse('2026-12-24T12:00:00Z'),originBudget:idleBudget});
+ const server=createService({now:()=>Date.parse(settings.NOW??'2026-12-24T12:00:00Z'),originBudget:idleBudget});
  try{
   await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
-  await run(`http://127.0.0.1:${server.address().port}`);
+  await run(`http://127.0.0.1:${server.address().port}`,{lineZip:path.join(lineDirectory,'gtfs-static.zip'),aggregateZip:path.join(published,'gtfs-static.zip')});
  }finally{
   server.closeAllConnections();await new Promise(resolve=>server.close(resolve));
   for(const name of Object.keys(process.env))if(!(name in previous))delete process.env[name];
@@ -51,6 +51,45 @@ test('static archives answer 304 when the consumer already has them',async()=>{
   }
   const aggregate=await fetch(base+'/v1/gtfs/aggregate/gtfs-static.zip');
   assert.equal(aggregate.headers.get('etag'),`"${digest}"`);await aggregate.text();
+ });
+});
+
+test('a line archive changed in place, with the same size and date, is downloaded again',async()=>{
+ await withService({},async (base,{lineZip})=>{
+  const route=`${base}/v1/gtfs/lines/${line}/gtfs-static.zip`;
+  const first=await fetch(route),etag=first.headers.get('etag');await first.text();
+  assert.equal(etag,`"${digest}"`);
+  const {atime,mtime}=await stat(lineZip),other=bytes.toUpperCase();assert.equal(other.length,bytes.length);
+  await writeFile(lineZip,other);await utimes(lineZip,atime,mtime);
+  const changed=await fetch(route,{headers:{'if-none-match':etag}});
+  assert.equal(changed.status,200);assert.equal(await changed.text(),other);assert.notEqual(changed.headers.get('etag'),etag);
+ });
+});
+test('304 answers have no body headers and keep the coverage of the archive',async()=>{
+ await withService({},async base=>{
+  const route=base+'/v1/gtfs/aggregate/gtfs-static.zip',answer=await fetch(route,{headers:{'if-none-match':`"${digest}"`}});
+  assert.equal(answer.status,304);assert.equal(answer.headers.get('content-length'),null);assert.equal(answer.headers.get('content-type'),null);
+  assert.equal(answer.headers.get('cache-control'),'no-cache');assert.equal(answer.headers.get('x-aggregate-status'),'published');
+  assert.equal(answer.headers.get('x-aggregate-date-to'),'2026-12-25');
+ });
+});
+test('an expired aggregate says so also in a 304',async()=>{
+ await withService({NOW:'2026-12-27T12:00:00Z'},async base=>{
+  const route=base+'/v1/gtfs/aggregate/gtfs-static.zip';
+  for(const [headers,status] of [[{},200],[{'if-none-match':`"${digest}"`},304]]){
+   const answer=await fetch(route,{headers});await answer.text();
+   assert.equal(answer.status,status);assert.equal(answer.headers.get('x-aggregate-status'),'expired');
+  }
+ });
+});
+test('a corrupt or missing archive is never confirmed with a 304',async()=>{
+ await withService({},async (base,{aggregateZip,lineZip})=>{
+  const aggregate=base+'/v1/gtfs/aggregate/gtfs-static.zip',known={headers:{'if-none-match':`"${digest}"`}};
+  await writeFile(aggregateZip,bytes.toUpperCase());
+  const corrupt=await fetch(aggregate,known);assert.equal(corrupt.status,503);await corrupt.text();
+  await rm(aggregateZip);const missing=await fetch(aggregate,known);assert.equal(missing.status,503);await missing.text();
+  await rm(lineZip);const noLine=await fetch(`${base}/v1/gtfs/lines/${line}/gtfs-static.zip`,known);
+  assert.ok(noLine.status>=400);assert.equal(noLine.headers.get('etag'),null);await noLine.text();
  });
 });
 
