@@ -76,13 +76,13 @@ Las rutas admiten el prefijo `/v1`. Las consultas siguientes utilizan GET; las r
 
 `date` usa YYYY-MM-DD. La interfaz compatible bajo `/mobileappgatewayserviceapi/api/` conserva los cuerpos del origen y añade `X-Cache-Status` y `X-Received-At`. Expone las rutas de topología, cartografía, horarios, estimaciones, posiciones e incidencias compatibles; posiciones e incidencias usan POST JSON de consulta. En las rutas con equivalente en `/v1` se exigen y validan los mismos parámetros, y los demás se ignoran.
 
+Las respuestas JSON de datos del origen a partir de 16 KB se envían comprimidas a los clientes que lo indican con `Accept-Encoding: gzip`; por ejemplo, `/v1/routeStops` pasa de unos 10 MB a 1 MB. Se conservan preparadas hasta 48 MB. Si hay dos compresiones en marcha o falla una, se responde sin comprimir. Con `curl`, use `--compressed`.
+
 ### Disponibilidad y tiempo real
 
 Un agregado verificado que cubre el día actual permanece utilizable aunque falle una actualización. Cuando caduca, `/v1/ready` devuelve 503; el ZIP se conserva como histórico e incluye `X-Aggregate-Status: expired`, `X-Aggregate-Date-From/To` y `X-Generation-Id`. Los consumidores deben comprobar estado y cobertura antes de importar. Una generación corrupta o ausente no se sirve. Véase [disponibilidad operativa](operational-availability.md).
 
 El RT agregado usa snapshots materializados y no dispara consultas al origen por cada lectura HTTP. Por defecto se activa el modo bajo demanda con una selección válida; las lecturas agregadas solo consumen la caché y no provocan nuevas consultas. Una respuesta vacía no demuestra ausencia de servicio. Una asociación incierta se descarta; las posiciones sin asociación no identifican un viaje. Los feeds no disponibles devuelven 503. Existe una extensión JSON opcional de predicciones independientes que **no forma parte de GTFS Realtime**. Consulte [tiempo real](realtime.md) para contratos, límites y modos.
-
-Las respuestas JSON de datos del origen a partir de 16 KB se envían comprimidas a los clientes que lo indican con `Accept-Encoding: gzip`; por ejemplo, `/v1/routeStops` pasa de unos 10 MB a 1 MB. Se conservan preparadas hasta 48 MB. Si hay dos compresiones en marcha o falla una, se responde sin comprimir. Con `curl`, use `--compressed`.
 
 ## Desarrollo
 
