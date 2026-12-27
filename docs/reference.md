@@ -74,7 +74,7 @@ Las rutas admiten el prefijo `/v1`. Las consultas siguientes utilizan GET; las r
 | `/v1/gtfs/aggregate/trip-updates`, `…/vehicle-positions` | GTFS Realtime agregado, opcional |
 | `/v1/gtfs/aggregate/stop-predictions` | Extensión JSON opcional, predicciones independientes sin identificar un viaje; no es GTFS-RT ni garantiza cobertura |
 
-`date` usa YYYY-MM-DD. La interfaz compatible bajo `/mobileappgatewayserviceapi/api/` conserva los cuerpos del origen y añade `X-Cache-Status` y `X-Received-At`. Expone las rutas de topología, cartografía, horarios, estimaciones, posiciones e incidencias compatibles; posiciones e incidencias usan POST JSON de consulta. En las rutas con equivalente en `/v1` se exigen y validan los mismos parámetros, y los demás se ignoran.
+`date` usa YYYY-MM-DD; la interfaz compatible admite también una hora ISO 8601 y la reenvía tal cual. La interfaz compatible, bajo `/mobileappgatewayserviceapi/api/`, conserva los cuerpos del origen y añade `X-Cache-Status` y `X-Received-At`. Expone las rutas de topología, cartografía, horarios, estimaciones, posiciones e incidencias compatibles; posiciones e incidencias usan POST JSON de consulta. En las rutas con equivalente en `/v1` se exigen y validan los mismos parámetros, y los demás se ignoran.
 
 Las respuestas JSON de datos del origen a partir de 16 KB se envían comprimidas a los clientes que lo indican con `Accept-Encoding: gzip`; por ejemplo, `/v1/routeStops` pasa de unos 10 MB a 1 MB. Se conservan preparadas hasta 48 MB. Si hay dos compresiones en marcha o falla una, se responde sin comprimir. Con `curl`, use `--compressed`.
 
