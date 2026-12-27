@@ -5,7 +5,6 @@ import { SocksProxyAgent } from 'socks-proxy-agent';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { readFile, realpath } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createSchedulerSupervisor, schedulerProcessGroup } from './feeds/scheduler-supervisor.mjs';
@@ -14,7 +13,8 @@ import { features, selection } from './feeds/features.mjs';
 import { createOriginBudget } from './feeds/origin-budget.mjs';
 import { createLineFeed } from './feeds/line-feed.mjs';
 import { serveAggregateStatic, createAggregateVerifier, aggregateSummary, configuredIds } from './feeds/aggregate-serve.mjs';
-import { createCors, matchesEtag } from './feeds/http-caching.mjs';
+import { createCors } from './feeds/http-caching.mjs';
+import { createLineArchives } from './feeds/line-archive.mjs';
 import { createAggregateRT, publishedInputs } from './feeds/aggregate-rt.mjs';
 import { serveStopMetadata } from './feeds/stop-metadata.mjs';
 
@@ -173,6 +173,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
   pendingLineFeeds.set(key,pending);
   try{return await pending;}finally{if(pendingLineFeeds.get(key)===pending)pendingLineFeeds.delete(key);}
  }
+ const lineArchives=createLineArchives();
  const answerCors=createCors(process.env.CORS_ALLOW_ORIGIN||'');
  const aggregateRT = enabled.rt && enabled.selected && enabled.rtMode==='periodic' ? createAggregateRT({
   getPublishedInputs:()=>publishedInputs(lineDataDir,verifier), getLineFeed, now,
@@ -284,15 +285,7 @@ export function createService({getWorkerStatus=()=>({enabled:features().updates,
     const {feed, directory, zipSha256} = await getLineFeed(match[1]);
     if (match[2] !== 'gtfs-static.zip') return feed.serve(req, res, match[2]);
     const file = path.join(directory, 'gtfs-static.zip');
-    // The tag is the content itself, never its date, size or generation name.
-    const bytes = await readFile(file);
-    const digest = createHash('sha256').update(bytes).digest('hex'), etag = `"${digest}"`;
-    // Generations made before this field existed have nothing to compare with.
-    if (zipSha256 !== undefined && zipSha256 !== digest) throw Error('line_archive_corrupt');
-    const headers = {etag,'cache-control':'no-cache'};
-    if (matchesEtag(req.headers['if-none-match'], etag)) { res.writeHead(304, headers); return res.end(); }
-    res.writeHead(200, {...headers,'content-type':'application/zip','content-length':bytes.length});
-    return res.end(bytes);
+    return await lineArchives.serve(req, res, file, zipSha256);
    } catch (error) { return respond(error.code === 'ENOENT' ? 404 : 503, {error:'line_unavailable'}); }
   }
   if(req.method!=='GET')return respond(405,{error:'method_not_allowed'}); if(u.pathname==='/health')return respond(200,{status:'ok',version:API_VERSION});
