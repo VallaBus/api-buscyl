@@ -40,6 +40,8 @@ La inferencia reutiliza los horarios y la geometría del estático. Exige un can
 
 El informe cuenta grupos, ambigüedades, abstenciones y confirmaciones. Para cada confirmación compara paradas posteriores no utilizadas inicialmente con el viaje elegido y sus alternativas. La elegibilidad para revisión requiere al menos 600 grupos resueltos, siete fechas, tres trayectos, 90 % de resolución y cero discrepancias con límite binomial superior unilateral del 95 % inferior o igual a 0,5 %. No habilita publicación automáticamente. Las observaciones pueden estar correlacionadas y compartir errores. Este indicador mide coherencia, no precisión de identidad. Antes de activar la publicación deben evaluarse cobertura, sesgos y estabilidad por línea y sentido, y contrastarse con evidencia independiente cuando exista.
 
+La [simulación de la inferencia](inference-simulation.md) compara reglas con datos sintéticos de verdad conocida.
+
 ## Validación limitada
 
 Una validación en sombra compara candidatos con una correspondencia independiente y registra aciertos, errores, abstenciones y antigüedad. Debe incluir sentidos, paradas repetidas, fechas de servicio y cruces de medianoche. Sin verdad de referencia no se puede estimar precisión de asociación.
