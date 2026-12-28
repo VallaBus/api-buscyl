@@ -1,6 +1,6 @@
 import {createHash} from 'node:crypto';import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp, rm, readFile} from 'node:fs/promises';
+import {mkdtemp, rm, readFile, readdir, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
@@ -14,7 +14,7 @@ const python=(args,env)=>new Promise((resolve,reject)=>{
 });
 test('validated initial generation equals exact, and later contradiction repairs earlier dates',async()=>{
   const root=await mkdtemp(path.join(tmpdir(),'pattern-generation-'));
-  let changed=false, arrivalsCount=0;
+  let changed=false, arrivalsCount=0, onContradiction=null;
   const day=n=>new Date(Date.UTC(2030,0,1+n)).toISOString().slice(0,10);
   const schedule=date=>Array.from({length:5},(_,i)=>{
     const start=Date.parse(date+'T09:00:00Z')+i*1200000;
@@ -32,6 +32,7 @@ test('validated initial generation equals exact, and later contradiction repairs
     if(resource==='timetable/trips')return reply(schedule(date));
     if(resource==='timetable/theoreticalarrivaltimes'){
       arrivalsCount++;
+      if(date===day(2)&&onContradiction){const run=onContradiction;onContradiction=null;await run();}
       const trip=schedule(date).find(t=>t.iIdExpedicion===u.searchParams.get('serviceJourneyAppId'));
       return reply([{iIdParada:stops[0].iIdParada,iOrden:0,dtHora:trip.dtHora},
         {iIdParada:stops[1].iIdParada,iOrden:changed&&date===day(2)?2:1,dtHora:trip.dtHoraLlegada}]);
@@ -81,5 +82,19 @@ test('validated initial generation equals exact, and later contradiction repairs
     assert.equal(manifest.templateMetrics.repairRequests,6);
     await generate('changed-exact');
     await compare('repaired','changed-exact');
+
+    // A stored trip without its route stops the repair before any request for it.
+    const generations=path.join(root,'damaged',id(1),'generations');
+    onContradiction=async()=>{
+      const stage=(await readdir(generations)).find(name=>name.startsWith('.')),file=path.join(generations,stage,day(0)+'.json');
+      const snapshot=JSON.parse(await readFile(file,'utf8'));
+      for(const entry of snapshot.trips)delete entry.trip.iIdLineaTrayecto;
+      await writeFile(file,JSON.stringify(snapshot));
+    };
+    arrivalsCount=0;
+    const damaged=await python(['feeds/generate-line.py','--line',id(1),'--operator','TEST','--start-date',day(0),'--days','3',
+      '--output',path.join(root,'damaged')],{...env,...opt});
+    assert.notEqual(damaged.code,0);assert.match(damaged.err,/Generation failed: 'iIdLineaTrayecto'/);
+    assert.equal(arrivalsCount,15-6);
   } finally {app.closeAllConnections();await new Promise(r=>app.close(r));await rm(root,{recursive:true,force:true});}
 });

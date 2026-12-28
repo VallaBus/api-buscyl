@@ -28,6 +28,7 @@ def usable(at,now,floor=0):return cp.fresh(at,now,TTL,True) and (floor==0 or at>
 
 def event_key(event):return cp.digest([event['date'],event['route'],event['kind'],event.get('tripId')])
 def state(directory,now):
+    cp.day_key(now)  # Raises on an invalid time, also without a state file.
     p=Path(directory)/'.night-invalidation.json';empty={'version':2,'events':{}}
     if not p.exists():return empty
     s=work.read_envelope(p);events=s.get('events')

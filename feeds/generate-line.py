@@ -967,6 +967,8 @@ def generate(args):
                 tid = entry['trip']['iIdExpedicion']
                 if tid not in affected:
                     continue
+                if 'iIdLineaTrayecto' not in entry['trip']:  # Before any request.
+                    raise KeyError('iIdLineaTrayecto')
                 arrivals = get(args.base_url, 'arrivals', {'organizationAppId': operator_id,
                     'serviceJourneyAppId': tid, 'date': date})
                 if not isinstance(arrivals, list) or not arrivals:

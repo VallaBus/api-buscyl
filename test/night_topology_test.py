@@ -15,6 +15,11 @@ ROOT=Path(__file__).resolve().parents[1]/'feeds';spec=importlib.util.spec_from_f
 NOW=dt.datetime(2026,12,26,1,tzinfo=dt.timezone.utc).timestamp();ROUTE='synthetic-route'
 
 class NightTopologyTest(unittest.TestCase):
+    def test_invalid_time_is_rejected_also_without_a_state_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(night.state(root,NOW)['events'],{})
+            for bad in (float('nan'),float('inf'),None):
+                with self.assertRaises((ValueError,OverflowError,TypeError)):night.state(root,bad)
     def test_same_night_true_receipt_and_next_day_miss(self):
         with tempfile.TemporaryDirectory() as root,patch.dict(os.environ,{'LINE_STATIC_EDF_TOPOLOGY_NIGHT_CACHE_ENABLED':'true'}):
             with patch.object(gen.time,'time',return_value=NOW),patch.object(gen,'get',return_value=([{'key':1}],NOW,'refreshed')) as physical:
