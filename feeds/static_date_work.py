@@ -9,7 +9,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import time
 import static_checkpoint as cp
 from template_patterns import instant
 

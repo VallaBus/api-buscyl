@@ -8,7 +8,6 @@ import datetime as dt
 import fcntl
 import json
 import math
-import os
 from pathlib import Path
 import uuid
 from dataclasses import dataclass
@@ -94,7 +93,7 @@ def plan(directory,lines,namespace,anchor,days,now,policy,attempts=None):
     for row in rows:
         lid=row['lineId']; path=Path(directory)/lid; root=work.work_root(path)
         try:retain=_previous(directory,lid,anchor,days)
-        except (OSError,ValueError,TypeError,KeyError) as e:
+        except (OSError,ValueError,TypeError,KeyError):
             blockers.append((lid,'invalid_previous_generation'));continue
         context=None
         try:

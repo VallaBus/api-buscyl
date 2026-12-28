@@ -49,6 +49,25 @@ jobs:
           EOF
           sudo unshare --net sh "$RUNNER_TEMP/offline.sh" "$USER" "$PATH"
 
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.23.0
+          cache: npm
+      - uses: actions/setup-python@v7
+        with:
+          python-version: 3.14.11
+      - run: npm ci
+      - run: npm run lint
+      - run: pip install ruff==0.15.9
+      - run: npm run lint:python
+
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 10

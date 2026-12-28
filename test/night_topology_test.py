@@ -15,6 +15,11 @@ ROOT=Path(__file__).resolve().parents[1]/'feeds';spec=importlib.util.spec_from_f
 NOW=dt.datetime(2026,12,26,1,tzinfo=dt.timezone.utc).timestamp();ROUTE='synthetic-route'
 
 class NightTopologyTest(unittest.TestCase):
+    def test_invalid_time_is_rejected_also_without_a_state_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(night.state(root,NOW)['events'],{})
+            for bad in (float('nan'),float('inf'),None):
+                with self.assertRaises((ValueError,OverflowError,TypeError)):night.state(root,bad)
     def test_same_night_true_receipt_and_next_day_miss(self):
         with tempfile.TemporaryDirectory() as root,patch.dict(os.environ,{'LINE_STATIC_EDF_TOPOLOGY_NIGHT_CACHE_ENABLED':'true'}):
             with patch.object(gen.time,'time',return_value=NOW),patch.object(gen,'get',return_value=([{'key':1}],NOW,'refreshed')) as physical:
@@ -45,7 +50,7 @@ class NightTopologyTest(unittest.TestCase):
             self.assertEqual(list(night.state(directory,changed+2)['events']),[night.event_key(event)])
     def test_exact_same_trip_stop_sequence_change_and_geometry_epoch(self):
         import copy
-        from static_date_work_test import CONTEXT,LINE,NS,DAY,doc
+        from static_date_work_test import CONTEXT,LINE,DAY,doc
         prior=(ROUTE,((0,'a'),(1,'b')),NOW);known={'a':{},'b':{},'c':{}}
         same=[{'iOrden':0,'iIdParada':'a'},{'iOrden':1,'iIdParada':'b'}]
         moved=[{'iOrden':0,'iIdParada':'a'},{'iOrden':1,'iIdParada':'c'}]
@@ -116,7 +121,7 @@ class NightTopologyTest(unittest.TestCase):
             night.resolve_completed(t,'namespace',old,later);self.assertEqual(night.state(directory,later)['events'],current)
             night.resolve_completed(t,'namespace',current,later);self.assertEqual(night.state(directory,later)['events'],{})
     def test_global_stop_floor_still_blocks_other_selected_line_and_shared_lock(self):
-        import fcntl,copy
+        import fcntl
         from static_date_work_test import CONTEXT,LINE,NS,DAY,doc
         event={'lineId':'unselected-line','date':str(DAY),'route':'unselected-route','kind':'arrival','tripId':'trip','signature':cp.digest(['a','b'])}
         with tempfile.TemporaryDirectory() as t:

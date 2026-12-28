@@ -120,7 +120,7 @@ test('clients waiting for a shared verification hold no descriptors',{skip:proce
  });
 });
 test('too large, linked or mismatching archives are refused, also when already verified',async()=>{
- await withArchives({files:2,size:2000,maxBytes:2000,shas:{1:'0'.repeat(64)}},async({base,made,dir})=>{
+ await withArchives({files:2,size:2000,maxBytes:2000,shas:{1:'0'.repeat(64)}},async({base,made})=>{
   for(let i=0;i<2;i++)assert.equal((await download(base+'1',{'if-none-match':made[1].etag})).status,503);
   assert.equal((await download(base+'0')).status,200);
   await writeFile(made[0].file,randomBytes(2001));assert.equal((await download(base+'0')).status,503);

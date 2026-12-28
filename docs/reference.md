@@ -103,6 +103,8 @@ npm test
 npm start
 ```
 
+`npm run lint` revisa el JavaScript con [ESLint](https://eslint.org/) y el formato de `src.js` con [Prettier](https://prettier.io/); `npm run format` lo corrige. `npm run lint:python` revisa el Python con [Ruff](https://docs.astral.sh/ruff/), que se instala aparte. Los linters solo buscan errores reales, no estilo. Son herramientas de desarrollo: la imagen de Docker no las incluye.
+
 Las pruebas usan datos sintéticos, un servidor local y transporte simulado; no necesitan acceder al origen. Los archivos de datos publicados, capturas, resultados de pruebas de campo y archivos de configuración real quedan fuera del repositorio. Dirija las pruebas a un origen simulado.
 
 ## Licencia

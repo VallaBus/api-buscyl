@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,readFile,rm,rename,symlink,cp,readlink} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,readFile,rm,rename,symlink,cp} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
-import {createAggregateVerifier,serveAggregateStatic} from '../feeds/aggregate-serve.mjs';
+import {createAggregateVerifier} from '../feeds/aggregate-serve.mjs';
 import {publishedInputs} from '../feeds/aggregate-rt.mjs';
 import {createService} from '../src.js';
 

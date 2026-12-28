@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { associate } from '../feeds/line-feed.mjs';
-import { id, routes, stops, trips, arrivals } from '../fixtures/synthetic.mjs';
+import { id, routes, trips, arrivals } from '../fixtures/synthetic.mjs';
 
 const date='2030-01-01';
 const sourceArrivals=arrivals(date);
