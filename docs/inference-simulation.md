@@ -39,7 +39,7 @@ La misma semilla da siempre el mismo resultado. `--json` escribe los recuentos d
 
 ## Resultados
 
-20 semillas por caso. Cada celda indica **enlaces falsos entre los hechos (%) / cobertura (%)**. La cobertura es la parte de las recepciones que recibe un enlace, correcto o no; el resto son abstenciones.
+3.280 semillas por caso, de la 1001 a la 4280 (`--from 1001 --seeds 3280`, unas 18 horas de CPU). Cada celda indica **enlaces falsos entre los hechos (%) / cobertura (%)**. La cobertura es la parte de las recepciones que recibe un enlace, correcto o no; el resto son abstenciones. Un 0,0 puede ser un valor inferior al 0,05 %.
 
 **Los porcentajes cuentan recepciones, no viajes.** Una recepción es un autobús visto en una ronda:
 
@@ -48,44 +48,45 @@ La misma semilla da siempre el mismo resultado. `--json` escribe los recuentos d
 
 | Caso | `nearest` | `current` | `guarded` | `tracked` | `departure` | `order` | `anchored` | `chained` |
 |---|---|---|---|---|---|---|---|---|
-| 10 min, puntual | 2,9 / 99,4 | 0,1 / 76,6 | 0,0 / 33,6 | 1,2 / 81,5 | 11,3 / 99,5 | 30,6 / 100,0 | 0,0 / 49,4 | 0,0 / 81,4 |
-| 10 min, medio | 41,4 / 99,4 | 32,7 / 40,3 | 0,0 / 3,3 | 40,2 / 76,3 | 14,8 / 99,8 | 32,2 / 97,3 | 0,0 / 49,4 | 0,0 / 83,7 |
-| 10 min, fuerte | 71,4 / 99,3 | 79,2 / 37,8 | 0,0 / 2,2 | 71,7 / 76,5 | 46,5 / 99,9 | 39,0 / 94,2 | 0,0 / 49,4 | 0,0 / 84,3 |
-| 15 min, puntual | 0,0 / 99,4 | 0,0 / 86,8 | 0,0 / 87,9 | 0,0 / 84,2 | 12,2 / 99,7 | 12,6 / 100,0 | 0,0 / 50,2 | 0,0 / 79,7 |
-| 15 min, medio | 18,3 / 99,3 | 3,5 / 48,0 | 0,0 / 40,3 | 15,9 / 78,5 | 5,9 / 99,9 | 12,8 / 100,0 | 0,0 / 50,2 | 0,0 / 83,6 |
-| 15 min, fuerte | 53,8 / 99,1 | 56,7 / 34,5 | 12,3 / 17,8 | 54,1 / 78,4 | 15,5 / 100,0 | 16,0 / 97,9 | 0,0 / 50,2 | 0,0 / 84,7 |
-| 30 min, puntual | 0,0 / 99,4 | 0,0 / 86,7 | 0,0 / 97,9 | 0,0 / 84,2 | 12,7 / 98,5 | 14,5 / 100,0 | 0,0 / 53,1 | 0,0 / 81,2 |
-| 30 min, medio | 0,5 / 99,4 | 0,0 / 50,2 | 0,0 / 96,7 | 0,2 / 84,0 | 4,6 / 99,6 | 14,6 / 100,0 | 0,0 / 53,0 | 0,0 / 84,8 |
-| 30 min, fuerte | 10,7 / 99,3 | 0,8 / 22,7 | 4,2 / 82,2 | 9,2 / 81,2 | 1,7 / 99,8 | 14,5 / 100,0 | 0,0 / 53,0 | 0,0 / 84,8 |
-| 60 min, puntual | 0,0 / 99,3 | 0,0 / 87,0 | 0,0 / 97,9 | 0,0 / 84,2 | 12,7 / 99,2 | 2,6 / 100,0 | 0,0 / 46,0 | 0,0 / 74,8 |
-| 60 min, medio | 0,0 / 99,4 | 0,0 / 53,1 | 0,0 / 98,0 | 0,0 / 84,3 | 6,0 / 100,0 | 2,6 / 100,0 | 0,0 / 45,9 | 0,0 / 79,6 |
-| 60 min, fuerte | 0,0 / 97,9 | 0,0 / 23,9 | 0,0 / 96,5 | 0,0 / 83,2 | 1,7 / 100,0 | 2,6 / 100,0 | 0,0 / 46,1 | 0,0 / 81,0 |
-| 10 min, sin cancelaciones | 41,3 / 99,4 | 30,9 / 41,1 | 0,0 / 3,2 | 39,9 / 75,5 | 15,3 / 99,8 | 3,4 / 97,6 | 0,0 / 47,6 | 0,0 / 81,9 |
-| 10 min, 10 % cancelados | 41,1 / 99,3 | 32,5 / 41,4 | 0,0 / 2,5 | 39,9 / 76,8 | 14,8 / 99,8 | 77,9 / 96,8 | 0,0 / 49,3 | 0,0 / 82,0 |
-| 10 min, 40 % de recepciones perdidas | 41,5 / 99,4 | 33,9 / 26,0 | 0,0 / 2,8 | 40,6 / 66,6 | 14,8 / 60,7 | 32,7 / 96,9 | 0,0 / 49,3 | 0,0 / 84,3 |
-| 10 min, bucle | 41,4 / 99,5 | 28,4 / 39,5 | 0,0 / 2,5 | 40,2 / 75,6 | 11,6 / 100,0 | 40,5 / 97,7 | 0,0 / 51,5 | 0,0 / 86,9 |
-| 10 min, retraso igual a la frecuencia | 97,2 / 99,4 | 100,0 / 85,4 | 0,0 / 1,4 | 97,2 / 84,3 | 88,7 / 100,0 | 0,0 / 100,0 | 0,0 / 47,6 | 0,0 / 84,1 |
-| 10 min, referencia en el 10 % | 41,4 / 99,4 | 32,7 / 40,3 | 0,0 / 3,3 | 40,2 / 76,3 | 14,8 / 99,8 | 32,2 / 97,3 | 0,0 / 9,7 | 0,0 / 31,1 |
-| 10 min, referencia en el 100 % | 41,4 / 99,4 | 32,7 / 40,3 | 0,0 / 3,3 | 40,2 / 76,3 | 14,8 / 99,8 | 32,2 / 97,3 | 0,0 / 100,0 | 0,0 / 100,0 |
-| 10 min, 5 % de referencias erróneas | 41,4 / 99,4 | 32,7 / 40,3 | 0,0 / 3,3 | 40,2 / 76,3 | 14,8 / 99,8 | 32,2 / 97,3 | 5,9 / 49,4 | 3,7 / 81,2 |
-| 10 min, 5 % de cambios de vehículo | 41,9 / 99,4 | 33,6 / 40,2 | 0,0 / 3,3 | 40,7 / 76,4 | 14,9 / 99,8 | 32,2 / 97,4 | 0,0 / 49,4 | 1,3 / 81,7 |
-| 30 min, sin cancelaciones | 0,7 / 99,5 | 0,0 / 50,1 | 0,0 / 96,3 | 0,2 / 83,8 | 4,9 / 99,6 | 0,0 / 100,0 | 0,0 / 52,4 | 0,0 / 86,7 |
-| 30 min, 10 % cancelados | 0,3 / 99,4 | 0,0 / 48,3 | 0,0 / 96,6 | 0,0 / 83,8 | 3,3 / 99,8 | 42,2 / 100,0 | 0,0 / 52,8 | 0,0 / 86,5 |
-| 30 min, 40 % de recepciones perdidas | 0,4 / 99,4 | 0,0 / 29,0 | 0,0 / 97,0 | 0,2 / 73,3 | 4,6 / 61,1 | 14,5 / 100,0 | 0,0 / 53,0 | 0,0 / 85,2 |
-| 30 min, bucle | 0,5 / 99,1 | 0,0 / 42,7 | 0,0 / 96,7 | 0,0 / 83,5 | 0,0 / 100,0 | 1,3 / 100,0 | 0,0 / 46,9 | 0,0 / 86,8 |
-| 30 min, retraso igual a la frecuencia | 100,0 / 91,2 | 100,0 / 82,6 | 100,0 / 89,8 | 100,0 / 77,2 | 82,3 / 100,0 | 0,0 / 100,0 | 0,0 / 52,4 | 0,0 / 52,4 |
-| 30 min, referencia en el 10 % | 0,5 / 99,4 | 0,0 / 50,2 | 0,0 / 96,7 | 0,2 / 84,0 | 4,6 / 99,6 | 14,6 / 100,0 | 0,0 / 11,8 | 0,0 / 31,9 |
-| 30 min, referencia en el 100 % | 0,5 / 99,4 | 0,0 / 50,2 | 0,0 / 96,7 | 0,2 / 84,0 | 4,6 / 99,6 | 14,6 / 100,0 | 0,0 / 100,0 | 0,0 / 100,0 |
-| 30 min, 5 % de referencias erróneas | 0,5 / 99,4 | 0,0 / 50,2 | 0,0 / 96,7 | 0,2 / 84,0 | 4,6 / 99,6 | 14,6 / 100,0 | 2,8 / 53,0 | 1,8 / 84,2 |
-| 30 min, 5 % de cambios de vehículo | 0,5 / 99,4 | 0,0 / 49,9 | 0,0 / 96,7 | 0,2 / 84,0 | 4,6 / 99,6 | 14,6 / 100,0 | 0,0 / 53,0 | 0,0 / 80,5 |
+| 10 min, puntual | 3,2 / 99,4 | 0,1 / 76,8 | 0,0 / 29,8 | 1,5 / 81,5 | 11,1 / 99,7 | 28,2 / 100,0 | 0,0 / 50,1 | 0,0 / 81,4 |
+| 10 min, medio | 39,9 / 99,4 | 29,3 / 40,5 | 0,0 / 2,6 | 38,6 / 76,0 | 15,1 / 99,9 | 30,3 / 97,1 | 0,0 / 50,1 | 0,0 / 83,8 |
+| 10 min, fuerte | 71,0 / 99,3 | 77,9 / 37,1 | 3,7 / 1,7 | 71,2 / 76,2 | 45,3 / 99,9 | 38,7 / 94,3 | 0,0 / 50,1 | 0,0 / 84,6 |
+| 15 min, puntual | 0,1 / 99,4 | 0,0 / 86,1 | 0,0 / 83,2 | 0,0 / 84,1 | 10,9 / 99,5 | 20,1 / 100,0 | 0,0 / 50,0 | 0,0 / 80,9 |
+| 15 min, medio | 19,1 / 99,4 | 4,6 / 48,1 | 0,0 / 40,6 | 16,8 / 78,6 | 5,6 / 99,8 | 20,2 / 99,8 | 0,0 / 50,0 | 0,0 / 83,3 |
+| 15 min, fuerte | 53,9 / 99,3 | 58,3 / 34,7 | 13,0 / 18,1 | 53,9 / 78,3 | 16,9 / 99,9 | 22,9 / 98,1 | 0,0 / 50,0 | 0,0 / 84,1 |
+| 30 min, puntual | 0,0 / 99,4 | 0,0 / 86,3 | 0,0 / 97,9 | 0,0 / 84,3 | 10,6 / 99,1 | 10,3 / 100,0 | 0,0 / 49,9 | 0,0 / 78,9 |
+| 30 min, medio | 0,3 / 99,4 | 0,0 / 50,8 | 0,0 / 97,0 | 0,2 / 84,0 | 4,8 / 99,5 | 10,3 / 100,0 | 0,0 / 49,9 | 0,0 / 81,3 |
+| 30 min, fuerte | 11,8 / 99,2 | 0,3 / 22,6 | 2,8 / 80,6 | 10,4 / 81,3 | 1,7 / 99,8 | 10,3 / 100,0 | 0,0 / 49,9 | 0,0 / 82,1 |
+| 60 min, puntual | 0,0 / 99,4 | 0,0 / 86,3 | 0,0 / 97,9 | 0,0 / 84,2 | 9,6 / 98,1 | 5,0 / 100,0 | 0,0 / 50,5 | 0,0 / 79,1 |
+| 60 min, medio | 0,0 / 99,4 | 0,0 / 50,8 | 0,0 / 97,9 | 0,0 / 84,2 | 4,4 / 99,1 | 5,0 / 100,0 | 0,0 / 50,5 | 0,0 / 81,4 |
+| 60 min, fuerte | 0,0 / 97,0 | 0,0 / 23,6 | 0,0 / 95,5 | 0,0 / 82,4 | 1,6 / 99,7 | 5,0 / 100,0 | 0,0 / 50,5 | 0,0 / 82,3 |
+| 10 min, sin cancelaciones | 40,0 / 99,4 | 29,2 / 40,1 | 0,0 / 2,7 | 38,7 / 76,0 | 15,0 / 99,9 | 3,4 / 97,1 | 0,0 / 50,0 | 0,0 / 84,1 |
+| 10 min, 10 % cancelados | 40,0 / 99,4 | 30,2 / 42,1 | 0,0 / 2,5 | 38,6 / 75,9 | 15,0 / 99,9 | 73,4 / 97,4 | 0,0 / 50,0 | 0,0 / 83,0 |
+| 10 min, 40 % de recepciones perdidas | 39,9 / 99,4 | 31,1 / 26,5 | 0,0 / 2,6 | 38,6 / 66,3 | 15,1 / 61,4 | 31,2 / 96,8 | 0,0 / 50,1 | 0,0 / 84,6 |
+| 10 min, bucle | 39,7 / 99,4 | 28,9 / 40,6 | 0,0 / 2,8 | 38,4 / 76,1 | 11,3 / 100,0 | 31,0 / 97,2 | 0,0 / 50,1 | 0,0 / 86,1 |
+| 10 min, retraso igual a la frecuencia | 97,2 / 99,4 | 100,0 / 85,6 | 0,0 / 1,4 | 97,2 / 84,2 | 89,2 / 100,0 | 0,0 / 100,0 | 0,0 / 50,0 | 0,0 / 86,2 |
+| 10 min, referencia en el 10 % | 39,9 / 99,4 | 29,3 / 40,5 | 0,0 / 2,6 | 38,6 / 76,0 | 15,1 / 99,9 | 30,3 / 97,1 | 0,0 / 10,1 | 0,0 / 32,3 |
+| 10 min, referencia en el 100 % | 39,9 / 99,4 | 29,3 / 40,5 | 0,0 / 2,6 | 38,6 / 76,0 | 15,1 / 99,9 | 30,3 / 97,1 | 0,0 / 100,0 | 0,0 / 100,0 |
+| 10 min, 5 % de referencias erróneas | 39,9 / 99,4 | 29,3 / 40,5 | 0,0 / 2,6 | 38,6 / 76,0 | 15,1 / 99,9 | 30,3 / 97,1 | 5,0 / 50,1 | 3,3 / 82,3 |
+| 10 min, 5 % de cambios de vehículo | 40,2 / 99,4 | 29,7 / 40,3 | 0,0 / 2,6 | 38,9 / 75,9 | 15,2 / 99,9 | 30,3 / 97,1 | 0,0 / 50,1 | 1,5 / 82,6 |
+| 30 min, sin cancelaciones | 0,3 / 99,4 | 0,0 / 50,8 | 0,0 / 97,0 | 0,2 / 84,0 | 4,8 / 99,5 | 0,0 / 100,0 | 0,0 / 50,0 | 0,0 / 81,7 |
+| 30 min, 10 % cancelados | 0,4 / 99,4 | 0,0 / 50,8 | 0,0 / 97,0 | 0,2 / 84,0 | 4,8 / 99,5 | 38,7 / 100,0 | 0,0 / 50,3 | 0,0 / 80,4 |
+| 30 min, 40 % de recepciones perdidas | 0,4 / 99,4 | 0,0 / 30,4 | 0,0 / 97,0 | 0,2 / 73,6 | 4,8 / 61,3 | 10,3 / 100,0 | 0,0 / 49,9 | 0,0 / 82,0 |
+| 30 min, bucle | 0,4 / 99,4 | 0,0 / 51,2 | 0,0 / 96,9 | 0,2 / 84,0 | 0,0 / 100,0 | 10,5 / 100,0 | 0,0 / 49,8 | 0,0 / 83,1 |
+| 30 min, retraso igual a la frecuencia | 100,0 / 91,1 | 100,0 / 82,5 | 100,0 / 89,7 | 100,0 / 77,2 | 84,0 / 100,0 | 0,0 / 100,0 | 0,0 / 49,9 | 0,0 / 49,9 |
+| 30 min, referencia en el 10 % | 0,3 / 99,4 | 0,0 / 50,8 | 0,0 / 97,0 | 0,2 / 84,0 | 4,8 / 99,5 | 10,3 / 100,0 | 0,0 / 10,0 | 0,0 / 28,0 |
+| 30 min, referencia en el 100 % | 0,3 / 99,4 | 0,0 / 50,8 | 0,0 / 97,0 | 0,2 / 84,0 | 4,8 / 99,5 | 10,3 / 100,0 | 0,0 / 100,0 | 0,0 / 100,0 |
+| 30 min, 5 % de referencias erróneas | 0,3 / 99,4 | 0,0 / 50,8 | 0,0 / 97,0 | 0,2 / 84,0 | 4,8 / 99,5 | 10,3 / 100,0 | 5,0 / 49,9 | 3,1 / 79,6 |
+| 30 min, 5 % de cambios de vehículo | 0,3 / 99,4 | 0,0 / 50,5 | 0,0 / 97,0 | 0,2 / 84,0 | 4,8 / 99,5 | 10,3 / 100,0 | 0,0 / 49,9 | 0,0 / 79,0 |
 
 ## Conclusiones
 
 - **Seguir todo el recorrido no resuelve la ambigüedad.** `tracked` falla casi tanto como `nearest`: un retraso constante encaja igual de bien en todas las rondas.
 - **Con un retraso igual a la frecuencia, todos los viajes que confirma el código actual son erróneos**, tanto con un autobús cada 10 minutos como cada 30.
+- **`guarded` reduce los errores con mucha frecuencia, pero no los elimina.** Con un autobús cada 10 minutos y retraso fuerte solo enlaza el 1,7 % de las recepciones, y el 3,7 % de esos enlaces es falso. Con 20 semillas no aparecía ninguno.
 - **La hora de salida no identifica el viaje por sí sola**, porque tiene la misma ambigüedad que el resto de horas.
 - **Contar salidas funciona solo si no hay cancelaciones.** Una sola sin aviso desplaza todos los viajes siguientes. Con mucha frecuencia también falla si un autobús adelanta a otro.
-- **Una referencia externa correcta sí resuelve el caso difícil.** En este escenario, con la rotación y el vehículo conocidos, una referencia en el 10 % de los viajes da alrededor de un 31 % de cobertura; en la mitad, entre el 75 % y el 87 % en la mayoría de los casos.
+- **Una referencia externa correcta sí resuelve el caso difícil.** En este escenario, con la rotación y el vehículo conocidos, una referencia en el 10 % de los viajes da entre un 28 % y un 32 % de cobertura; en la mitad, entre el 78 % y el 87 % en la mayoría de los casos.
 - **La calidad de la referencia limita el resultado.** Una errónea se propaga por la rotación, y los cambios de vehículo sin aviso también crean enlaces falsos.
 - **Las cancelaciones, el bucle y las recepciones perdidas** apenas cambian los errores de `current`, pero perder recepciones reduce su cobertura.
 
