@@ -15,9 +15,9 @@ export const RULES = {
   nearest: 'first candidate of associate(), without margin',
   current: 'code in main: confirmed_in_shadow',
   guarded: 'current margin, and no earlier trip that is still possible is left without an owner',
-  tracked: 'at least 5 rounds of the same operating identity, 90 % of them with the same first candidate',
+  tracked: 'at least 5 rounds with a candidate for the same operating identity, 90 % of those with the same one',
   departure: 'observed departure from the terminus, matched to the last trip that should have left',
-  order: 'n-th observed departure of the day is the n-th trip',
+  order: 'n-th journey seen of the day is the n-th trip; none when several of the route appear in the same round',
   anchored: 'external reference that names the trip at the departure, kept for that journey only',
   chained: 'the same references, extended to the other journeys of the vehicle with a known rotation'
 };
@@ -102,20 +102,20 @@ export function simulate(overrides, seed) {
   const results = Object.fromEntries(Object.keys(RULES).map(name => [name, { right: 0, wrong: 0, none: 0, journeysWrong: new Set() }]));
   let observations = 0;
 
-  // What each journey can know from its first reception on.
-  function meet(j, now) {
+  // What each journey can know from its first reception on. Those first received in
+  // the same round have no known order among them, but they all count for the next.
+  function meet(j, now, together) {
     const list = starts.get(j.route.id), nth = departed.get(j.route.id) ?? 0;
-    departed.set(j.route.id, nth + 1);
     const witnessed = now - j.pass[0] < ROUND; // seen in the first round after leaving
     const departure = witnessed ? list.findLast(t => t.start <= now)?.tripId : null;
     if (j.reference) blocks.set(j.vehicle, place.get(j.reference).block);
     // Trips of one vehicle are a whole cycle apart, so its rotation leaves one option.
     const near = blocks.has(j.vehicle) ? rotation[blocks.get(j.vehicle)].filter(t => t.tripId.startsWith(j.route.id + '-') && t.start <= now && now - t.start <= MAX_DELAY + ROUND) : [];
-    seen.set(j.id, { departure, order: list[nth]?.tripId, anchored: j.reference, chained: j.reference ?? (near.length === 1 ? near[0].tripId : null) });
+    seen.set(j.id, { departure, order: together === 1 ? list[nth]?.tripId : null, anchored: j.reference, chained: j.reference ?? (near.length === 1 ? near[0].tripId : null) });
   }
 
   for (let now = T0; now < T0 + SERVICE + 4 * 60 * MIN; now += ROUND) {
-    const estimates = [], positions = {}, active = [];
+    const estimates = [], positions = {}, active = [], fresh = new Map();
     for (const j of journeys) {
       if (now < j.pass[0] || now >= j.pass[STOPS - 4] || options.lost && rng.next() < options.lost) continue;
       const i = j.pass.findLastIndex(t => t <= now), metres = (i + (now - j.pass[i]) / (j.pass[i + 1] - j.pass[i])) * GAP;
@@ -123,7 +123,11 @@ export function simulate(overrides, seed) {
         dtHora: iso(j.pass[k] + rng.normal() * 20000 * Math.sqrt(k - i)), iMetros: Math.max(1, k * GAP - metres + rng.normal() * 20), receivedAt: now });
       (positions[j.route.id] ??= []).push({ sCostado: `bus-${j.vehicle}`, ...j.route.at(metres + rng.normal() * 10) });
       active.push(j);
-      if (!seen.has(j.id)) meet(j, now);
+      if (!seen.has(j.id)) fresh.set(j.route.id, [...(fresh.get(j.route.id) ?? []), j]);
+    }
+    for (const [route, group] of fresh) {
+      for (const j of group) meet(j, now, group.length);
+      departed.set(route, (departed.get(route) ?? 0) + group.length);
     }
     const loose = new Map(associate(snapshot, estimates, { margin: 0, diagnostic: true }).map(m => [m.operationalTripId, m]));
     const margin = associate(snapshot, estimates), current = associate(snapshot, estimates);

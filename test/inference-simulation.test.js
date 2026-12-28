@@ -25,6 +25,11 @@ test('references that are missing or wrong are not hidden',()=>{
  const all=simulate({headway:30,coverage:1,wrong:1},1);
  for(const rule of ['anchored','chained'])assert.equal(wrong(all,rule),all.observations,rule);
 });
+test('buses of a route first seen in the same round have no order',()=>{
+ const calm=simulate({headway:60,delay:'punctual',cancelled:0},1),crowded=simulate({headway:10,delay:'strong',lost:0.4},1);
+ assert.equal(calm.rules.order.none,0);
+ assert.ok(crowded.rules.order.none>0);assert.equal(crowded.rules.departure.right+crowded.rules.departure.wrong+crowded.rules.departure.none,crowded.observations);
+});
 test('a summary adds its runs and gives rates over links and observations',()=>{
  const two=summarize({headway:60},2),runs=[simulate({headway:60},1),simulate({headway:60},2)],r=two.rules.nearest;
  assert.equal(two.observations,runs[0].observations+runs[1].observations);
