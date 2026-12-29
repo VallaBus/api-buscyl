@@ -8,7 +8,8 @@ const staticPaths = new Set(['topology/lines','topology/routes','topology/stops'
  'topology/version','cartography/operators','cartography/provinces','cartography/municipalities',
  'cartography/routeCoordinates','cartography/coordinates','timetable/trips',
  'timetable/theoreticalarrivaltimes','timetable/routes','time/zeroTime']);
-const ACCESS_PAUSE=60*60*1000,ACCESS_PROBE_INTERVAL=24*60*60*1000,ACCESS_SETTLE=15000;
+const ACCESS_PAUSE_MIN_SECONDS=300,ACCESS_PAUSE_DEFAULT_SECONDS=3600,ACCESS_PAUSE_MAX_SECONDS=3600,ACCESS_PROBE_INTERVAL=24*60*60*1000,ACCESS_SETTLE=15000;
+const validAccessPauseSeconds=n=>Number.isSafeInteger(n)&&n>=ACCESS_PAUSE_MIN_SECONDS&&n<=ACCESS_PAUSE_MAX_SECONDS;
 const realtimePaths = new Set(['estimations','vehiclestatus/vehiclepositions','incident']);
 export function classify(url) {
  const pathname = new URL(url).pathname;
@@ -55,6 +56,8 @@ function config(env) {
  const backoff=integer(env,'ORIGIN_FAILURE_BACKOFF_MS',30000);
  const recoveryFlag=env.ORIGIN_ACCESS_RECOVERY_ENABLED||'false';if(!['true','false'].includes(recoveryFlag))throw Error('Invalid ORIGIN_ACCESS_RECOVERY_ENABLED');
  const accessRecovery=recoveryFlag==='true';
+ const accessRecoveryPause=integer(env,'ORIGIN_ACCESS_RECOVERY_COOLDOWN_SECONDS',ACCESS_PAUSE_DEFAULT_SECONDS);
+ if(!validAccessPauseSeconds(accessRecoveryPause))throw Error('Invalid ORIGIN_ACCESS_RECOVERY_COOLDOWN_SECONDS');
  if(accessRecovery&&(mode!=='rate'||concurrency!==1||(env.LINE_AGGREGATE_RT_MODE||'demand')!=='demand'))throw Error('Access recovery requires single rate authority and demand RT');
  const profile=mode==='rate'?{minuteRate:integer(env,'ORIGIN_RT_REFILL_PER_MIN',null),minuteBurst:integer(env,'ORIGIN_RT_BURST',null),
   hourRate:integer(env,'ORIGIN_RT_REFILL_PER_HOUR',null),hourBurst:integer(env,'ORIGIN_RT_HOUR_BURST',null),
@@ -64,7 +67,7 @@ function config(env) {
  if(auxiliary<0 || auxiliary>50 || concurrency<1 || concurrency>16 || failures<1 || backoff<1000 ||
     (total!==null && realtime!==null && realtime>total)) throw Error('Invalid origin budget configuration');
  return {mode,profile,total, staticMax, realtime, auxiliary, interval, concurrency, failures, backoff,staticRate,staticStart,staticEnd,
-  adaptive,adaptiveIdentity,notBefore,recovery,accessRecovery,configured:[total,staticMax,realtime,interval].every(v=>v!==null)};
+  adaptive,adaptiveIdentity,notBefore,recovery,accessRecovery,accessRecoveryPauseMs:accessRecoveryPause*1000,configured:[total,staticMax,realtime,interval].every(v=>v!==null)};
 }
 function atomic(file, data) {
  const tmp=file+'.tmp-'+process.pid;
@@ -106,7 +109,7 @@ function validLedger(l,withRate) {
  if(l.lastAccessProbeAt!==undefined&&(!count(l.lastAccessProbeAt)||l.lastAccessProbeAt>l.lastStart))return false;
  if(l.accessSettleUntil!==undefined&&!count(l.accessSettleUntil))return false;
  if(l.accessRecovery!==undefined){const a=l.accessRecovery;
-  if(!a||Object.keys(a).sort().join(',')!=='configHash,eligibleAt,rejectedAt,rejectedKind,requestHash,scope,state'||!['cooldown','probing','static_review'].includes(a.state)||!['static','realtime'].includes(a.rejectedKind)||!/^[a-f0-9]{64}$/.test(a.scope)||!/^[a-f0-9]{64}$/.test(a.configHash)||!/^[a-f0-9]{64}$/.test(a.requestHash)||!count(a.rejectedAt)||!count(a.eligibleAt)||a.rejectedAt>l.lastStart||a.eligibleAt-a.rejectedAt!==ACCESS_PAUSE)return false;
+  if(!a||Object.keys(a).sort().join(',')!=='configHash,eligibleAt,rejectedAt,rejectedKind,requestHash,scope,state'||!['cooldown','probing','static_review'].includes(a.state)||!['static','realtime'].includes(a.rejectedKind)||!/^[a-f0-9]{64}$/.test(a.scope)||!/^[a-f0-9]{64}$/.test(a.configHash)||!/^[a-f0-9]{64}$/.test(a.requestHash)||!count(a.rejectedAt)||!count(a.eligibleAt)||a.rejectedAt>l.lastStart||!validAccessPauseSeconds((a.eligibleAt-a.rejectedAt)/1000))return false;
   if(a.state==='static_review'?(!l.blocked||a.rejectedKind!=='static'||!count(l.lastAccessProbeAt)||l.lastAccessProbeAt<a.eligibleAt):!l.blocked||a.state==='probing'&&(!count(l.lastAccessProbeAt)||l.lastAccessProbeAt<a.eligibleAt))return false;
  }
  return Number.isFinite(l.cooldownUntil) && Number.isFinite(l.lastStart) && count(l.failures) &&
@@ -334,7 +337,7 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
      try{if(typeof response.headers?.get==='function'){const challenge=response.headers.get('www-authenticate');challenged=challenge!==null&&challenge!==undefined;}}catch{}
      const canRecover=!started.probe&&!existing&&!ledger.accessRecovery&&response.status===401&&cfg.accessRecovery&&scope&&(kind==='static'||probeStop(url,options,aux)!==null)&&!challenged&&(ledger.lastAccessProbeAt===undefined||ledger.lastStart-ledger.lastAccessProbeAt>=ACCESS_PROBE_INTERVAL);
      ledger.blocked=true;
-     if(canRecover)ledger.accessRecovery={state:'cooldown',rejectedKind:kind,rejectedAt:ledger.lastStart,eligibleAt:ledger.lastStart+ACCESS_PAUSE,scope,configHash:configurationHash(),requestHash:requestHash(url,scope)};else delete ledger.accessRecovery;
+     if(canRecover)ledger.accessRecovery={state:'cooldown',rejectedKind:kind,rejectedAt:ledger.lastStart,eligibleAt:ledger.lastStart+cfg.accessRecoveryPauseMs,scope,configHash:configurationHash(),requestHash:requestHash(url,scope)};else delete ledger.accessRecovery;
     }
     else if(response.status===429) {cooldown('rate_limit',now()+retryDelay(response.headers?.get?.('retry-after'),now()));}
     else if(response.ok) ledger.failures=0;

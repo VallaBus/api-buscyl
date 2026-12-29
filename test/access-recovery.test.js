@@ -97,3 +97,40 @@ test('new RT-only state on rollback or disabled configuration remains physically
   await f.restart({ORIGIN_ACCESS_RECOVERY_ENABLED:'false'});await assert.rejects(f.b.fetch(eta(),{},f.fetch()),code('origin_access_blocked'));assert.equal(f.calls.length,2);
  }finally{await f.close();}
 });
+
+test('configurable five-minute pause: no early probe, exact same stop, one durable attempt',async()=>{
+ const f=await fixture({ORIGIN_ACCESS_RECOVERY_COOLDOWN_SECONDS:'300'});try{
+  await f.b.fetch(eta(),{},f.fetch(reply(401)));
+  const blocked=await f.read();assert.equal(blocked.accessRecovery.eligibleAt-blocked.accessRecovery.rejectedAt,300000);
+  f.advance(299999);assert.equal(f.b.status().access.probeEligible,false);
+  await assert.rejects(f.b.fetch(eta(),{},f.fetch()),code('origin_access_blocked'));assert.equal(f.calls.length,1);
+  f.advance(1);await f.restart();assert.equal(f.b.status().access.probeEligible,true);
+  await assert.rejects(f.b.fetch(eta(other),{},f.fetch()),code('origin_access_blocked'));
+  await f.b.fetch(eta(),{},f.fetch());assert.equal(f.calls.length,2);assert.equal((await f.read()).lastAccessProbeAt,f.clock());
+  f.advance(15000);await f.b.fetch(eta(),{},f.fetch(reply(401)));f.advance(300000);
+  assert.equal(f.b.status().access.state,'authorization_review_required');await assert.rejects(f.b.fetch(eta(),{},f.fetch()),code('origin_access_blocked'));assert.equal(f.calls.length,3);
+ }finally{await f.close();}
+});
+
+for(const [initial,restart,seconds] of [['3600','300',3600],['300','3600',300],['','300',3600]])test(`persisted pause ${seconds}s is unchanged by restart with ${restart}s configuration`,async()=>{
+ const f=await fixture({ORIGIN_ACCESS_RECOVERY_COOLDOWN_SECONDS:initial});try{
+  await f.b.fetch(eta(),{},f.fetch(reply(401)));const before=await f.read();
+  assert.equal(before.accessRecovery.eligibleAt-before.accessRecovery.rejectedAt,seconds*1000);
+  f.advance(1000);await f.restart({ORIGIN_ACCESS_RECOVERY_COOLDOWN_SECONDS:restart});
+  assert.deepEqual((await f.read()).accessRecovery,before.accessRecovery);assert.equal(f.b.status().access.probeEligible,false);
+  f.advance(seconds*1000-1001);assert.equal(f.b.status().access.probeEligible,false);
+  await assert.rejects(f.b.fetch(eta(),{},f.fetch()),code('origin_access_blocked'));
+  f.advance(1);assert.equal(f.b.status().access.probeEligible,true);
+  await f.b.fetch(eta(),{},f.fetch());assert.equal(f.calls.length,2);
+ }finally{await f.close();}
+});
+
+test('invalid configured pause fails closed; persisted duration outside the allowed integer range is rejected',async()=>{
+ for(const value of ['0','299','3601','-300','300.5','300s',' 300','NaN','999999999999999999999'])assert.throws(()=>createOriginBudget({env:{...env,ORIGIN_ACCESS_RECOVERY_COOLDOWN_SECONDS:value}}),/Invalid ORIGIN_ACCESS_RECOVERY_COOLDOWN_SECONDS/);
+ const f=await fixture({ORIGIN_ACCESS_RECOVERY_COOLDOWN_SECONDS:'300'});try{
+  await f.b.fetch(eta(),{},f.fetch(reply(401)));const ledger=await f.read();
+  f.b.close();await wait();ledger.accessRecovery.eligibleAt=ledger.accessRecovery.rejectedAt+299999;
+  await writeFile(f.file,JSON.stringify(ledger));await assert.rejects(f.restart(),code('origin_ledger_invalid'));
+  assert.equal(f.calls.length,1);
+ }finally{await f.close();}
+});
