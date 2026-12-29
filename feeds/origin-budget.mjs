@@ -8,6 +8,7 @@ const staticPaths = new Set(['topology/lines','topology/routes','topology/stops'
  'topology/version','cartography/operators','cartography/provinces','cartography/municipalities',
  'cartography/routeCoordinates','cartography/coordinates','timetable/trips',
  'timetable/theoreticalarrivaltimes','timetable/routes','time/zeroTime']);
+const ACCESS_PAUSE=60*60*1000,ACCESS_PROBE_INTERVAL=24*60*60*1000,ACCESS_SETTLE=15000;
 const realtimePaths = new Set(['estimations','vehiclestatus/vehiclepositions','incident']);
 export function classify(url) {
  const pathname = new URL(url).pathname;
@@ -52,6 +53,9 @@ function config(env) {
  const concurrency=integer(env,'ORIGIN_MAX_CONCURRENT',1);
  const failures=integer(env,'ORIGIN_FAILURE_THRESHOLD',3);
  const backoff=integer(env,'ORIGIN_FAILURE_BACKOFF_MS',30000);
+ const recoveryFlag=env.ORIGIN_ACCESS_RECOVERY_ENABLED||'false';if(!['true','false'].includes(recoveryFlag))throw Error('Invalid ORIGIN_ACCESS_RECOVERY_ENABLED');
+ const accessRecovery=recoveryFlag==='true';
+ if(accessRecovery&&(mode!=='rate'||concurrency!==1||(env.LINE_AGGREGATE_RT_MODE||'demand')!=='demand'))throw Error('Access recovery requires single rate authority and demand RT');
  const profile=mode==='rate'?{minuteRate:integer(env,'ORIGIN_RT_REFILL_PER_MIN',null),minuteBurst:integer(env,'ORIGIN_RT_BURST',null),
   hourRate:integer(env,'ORIGIN_RT_REFILL_PER_HOUR',null),hourBurst:integer(env,'ORIGIN_RT_HOUR_BURST',null),
   auxRate:integer(env,'ORIGIN_AUX_REFILL_PER_MIN',0),auxBurst:integer(env,'ORIGIN_AUX_BURST',0)}:null;
@@ -60,7 +64,7 @@ function config(env) {
  if(auxiliary<0 || auxiliary>50 || concurrency<1 || concurrency>16 || failures<1 || backoff<1000 ||
     (total!==null && realtime!==null && realtime>total)) throw Error('Invalid origin budget configuration');
  return {mode,profile,total, staticMax, realtime, auxiliary, interval, concurrency, failures, backoff,staticRate,staticStart,staticEnd,
-  adaptive,adaptiveIdentity,notBefore,recovery,configured:[total,staticMax,realtime,interval].every(v=>v!==null)};
+  adaptive,adaptiveIdentity,notBefore,recovery,accessRecovery,configured:[total,staticMax,realtime,interval].every(v=>v!==null)};
 }
 function atomic(file, data) {
  const tmp=file+'.tmp-'+process.pid;
@@ -99,11 +103,17 @@ function validLedger(l,withRate) {
  if(aux!==undefined && (!dayPattern.test(aux?.day||'') || aux.day>l.day || !count(aux.count) || aux.count>50 ||
     aux.day===l.day&&aux.count>l.counts.realtime)) return false;
  if(withRate && (!count(l.lastStart) || l.rate!==undefined&&!validRateState(l.rate,l))) return false;
+ if(l.lastAccessProbeAt!==undefined&&(!count(l.lastAccessProbeAt)||l.lastAccessProbeAt>l.lastStart))return false;
+ if(l.accessSettleUntil!==undefined&&!count(l.accessSettleUntil))return false;
+ if(l.accessRecovery!==undefined){const a=l.accessRecovery;
+  if(!a||Object.keys(a).sort().join(',')!=='configHash,eligibleAt,rejectedAt,rejectedKind,requestHash,scope,state'||!['cooldown','probing','static_review'].includes(a.state)||!['static','realtime'].includes(a.rejectedKind)||!/^[a-f0-9]{64}$/.test(a.scope)||!/^[a-f0-9]{64}$/.test(a.configHash)||!/^[a-f0-9]{64}$/.test(a.requestHash)||!count(a.rejectedAt)||!count(a.eligibleAt)||a.rejectedAt>l.lastStart||a.eligibleAt-a.rejectedAt!==ACCESS_PAUSE)return false;
+  if(a.state==='static_review'?(!l.blocked||a.rejectedKind!=='static'||!count(l.lastAccessProbeAt)||l.lastAccessProbeAt<a.eligibleAt):!l.blocked||a.state==='probing'&&(!count(l.lastAccessProbeAt)||l.lastAccessProbeAt<a.eligibleAt))return false;
+ }
  return Number.isFinite(l.cooldownUntil) && Number.isFinite(l.lastStart) && count(l.failures) &&
   typeof l.blocked==='boolean' && [null,'rate_limit','transport'].includes(l.cooldownReason);
 }
 // Operator action after reviewing a 401/403. Requires the stopped service's lock,
-// refuses a state it cannot validate and changes nothing but the block.
+// refuses a state it cannot validate; clears access gates only, never counters or probe history.
 export async function unblockOrigin(directory) {
  const file=path.resolve(directory,'.origin-ledger.json');
  if(!fs.existsSync(file)) throw fault('origin_ledger_missing');
@@ -111,8 +121,8 @@ export async function unblockOrigin(directory) {
  try {
   let ledger;try{ledger=JSON.parse(fs.readFileSync(file,'utf8'));}catch{}
   if(!validLedger(ledger,ledger?.rate!==undefined)) throw fault('origin_ledger_invalid');
-  const marker=path.resolve(directory,'.origin-blocked.json'), changed=ledger.blocked||fs.existsSync(marker);
-  if(ledger.blocked) atomic(file,{...ledger,blocked:false});
+  const marker=path.resolve(directory,'.origin-blocked.json'), changed=ledger.blocked||ledger.accessRecovery!==undefined||fs.existsSync(marker);
+  if(ledger.blocked||ledger.accessRecovery!==undefined){const rest={...ledger,blocked:false};delete rest.accessRecovery;atomic(file,rest);}
   fs.rmSync(marker,{force:true}); // The scheduler's own pause for the same rejection.
   return changed;
  } finally {
@@ -171,6 +181,39 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
   if(day<ledger.day) throw fault('origin_clock_reversed');
   if(day!==ledger.day){ledger.day=day;ledger.counts={static:0,realtime:0,total:0};if(ledger.auxiliary)ledger.auxiliary={day,count:0};save();}
  }
+ const configurationHash=()=>createHash('sha256').update(JSON.stringify([env.OUTBOUND_PROXY_URL||'',env.ORIGIN_URL||''])).digest('hex');
+ function originScope(url){
+  try{const u=new URL(url),marker='/mobileappgatewayserviceapi/api/';
+   if(u.protocol!=='https:'||u.username||u.password||u.hash||!u.pathname.startsWith(marker))return null;
+   return createHash('sha256').update(JSON.stringify([u.origin,marker,env.OUTBOUND_PROXY_URL||'',env.ORIGIN_URL||''])).digest('hex');
+  }catch{return null;}
+ }
+ function readScope(url,options){
+  try{if((options?.method||'GET')!=='GET'||options?.body!==undefined&&options.body!==null||[...new Headers(options?.headers)].length)return null;return originScope(url);}catch{return null;}
+ }
+ const requestHash=(url,scope)=>createHash('sha256').update(JSON.stringify([scope,new URL(url).href,'GET'])).digest('hex');
+ function ordinaryRT(url,options){
+  try{const u=new URL(url),name=classify(u);if(name!=='realtime')return false;
+   if(u.pathname.endsWith('/estimations'))return probeStop(url,options,false)!==null;
+   const headers=[...new Headers(options?.headers)];if(u.pathname!=='/mobileappgatewayserviceapi/api/vehiclestatus/vehiclepositions'||u.search||options?.method!=='POST'||headers.length!==1||headers[0][0]!=='content-type'||headers[0][1]!=='application/json'||typeof options?.body!=='string')return false;
+   const ids=JSON.parse(options.body);return Array.isArray(ids)&&ids.length>0&&ids.length<=16&&ids.every(id=>typeof id==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id));
+  }catch{return false;}
+ }
+ const recoveryConfigured=()=>cfg.accessRecovery&&ledger?.accessRecovery?.configHash===configurationHash();
+ const rtRecovered=()=>recoveryConfigured()&&ledger?.blocked&&ledger.accessRecovery?.state==='static_review';
+ function probeStop(url,options,aux){
+  if(aux||!readScope(url,options))return null;const u=new URL(url);
+  if(u.pathname!=='/mobileappgatewayserviceapi/api/estimations'||[...u.searchParams.keys()].join(',')!=='routePointAppId')return null;
+  const id=u.searchParams.get('routePointAppId');return /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id||'')?id:null;
+ }
+ function recoverable(t){const a=ledger?.accessRecovery;return !!(recoveryConfigured()&&ledger?.blocked&&a?.state==='cooldown'&&t>=a.eligibleAt&&(ledger.lastAccessProbeAt===undefined||t-ledger.lastAccessProbeAt>=ACCESS_PROBE_INTERVAL));}
+ function eligibleProbe(url,options,aux,t){const a=ledger?.accessRecovery;return recoverable(t)&&probeStop(url,options,aux)!==null&&readScope(url,options)===a.scope&&(a.rejectedKind==='static'||requestHash(url,a.scope)===a.requestHash);}
+ function validPredictionRows(rows,stop){return Array.isArray(rows)&&rows.length>0&&rows.every(e=>e&&typeof e==='object'&&typeof e.iIdParada==='string'&&e.iIdParada.toLowerCase()===stop.toLowerCase()&&typeof e.iIdLineaTrayecto==='string'&&typeof e.dtHora==='string'&&Number.isFinite(Date.parse(e.dtHora)));}
+ function recoveryState(t,available){const a=ledger?.accessRecovery,staticBlocked=a?.state==='static_review';
+  if(staticBlocked)return {state:'static_authorization_review_required',probeEligible:false,staticBlocked:true,realtimeAllowed:available&&!!rtRecovered(),retryAt:null};
+  if(ledger?.blocked)return {state:a?.state==='cooldown'&&recoveryConfigured()?'authorization_cooldown':'authorization_review_required',probeEligible:recoverable(t)&&available,staticBlocked:true,retryAt:a?.state==='cooldown'&&recoveryConfigured()?new Date(a.eligibleAt).toISOString():null};
+  return {state:!available?'authority_unavailable':t<Math.max(ledger.cooldownUntil,ledger.accessSettleUntil||0)?'transient_cooldown':'eligible_subject_to_budget',probeEligible:false,staticBlocked:false,retryAt:null};
+ }
  const normalBusy=()=>activeNormal>0||waiting.some(x=>!x.aux);
  const localHour=t=>Number(new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Madrid',hour:'2-digit',hourCycle:'h23'}).format(new Date(t)));
  const configuredStaticOpen=t=>cfg.staticRate&&localHour(t)>=cfg.staticStart&&localHour(t)<cfg.staticEnd&&(!cfg.adaptive||!cfg.notBefore||dayKey(t)>=cfg.notBefore);
@@ -227,7 +270,10 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
     if(options?.signal?.aborted) throw fault('origin_request_expired');
     rollover(t);
     if(cfg.mode==='rate')ledger.rate=projectRate(ledger.rate,t);
-    if(ledger.blocked){if(cfg.mode==='rate')save();throw fault('origin_access_blocked');}
+    const probe=eligibleProbe(url,options,aux,t);
+    const recoveredRT=rtRecovered()&&kind==='realtime'&&originScope(url)===ledger.accessRecovery.scope&&ordinaryRT(url,options);
+    if(ledger.blocked&&!probe&&!recoveredRT){if(cfg.mode==='rate')save();throw fault('origin_access_blocked');}
+    if(t<(ledger.accessSettleUntil||0)){if(cfg.mode==='rate')save();throw fault('origin_circuit_open',{resetAt:new Date(ledger.accessSettleUntil).toISOString(),retryAfter:String(Math.ceil((ledger.accessSettleUntil-t)/1000))});}
     if(t<ledger.cooldownUntil){if(cfg.mode==='rate')save();throw fault(ledger.cooldownReason==='rate_limit'?'origin_cooldown':'origin_circuit_open',{
      status:ledger.cooldownReason==='rate_limit'?429:503,
      resetAt:new Date(ledger.cooldownUntil).toISOString(),
@@ -255,27 +301,41 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
      c.total++;c[kind]++;if(aux)ledger.auxiliary={day:ledger.day,count:auxCount+1};
     }
     ledger.lastStart=t;nextStart=t+cfg.interval;
+    if(probe){ledger.lastAccessProbeAt=t;ledger.accessRecovery.state='probing';}
     save(); // A crash after this point never refunds the attempt.
     nextStart=now()+cfg.interval;
     // Reservation is durable and never refunded; a lease expiring during fsync
     // must not dispatch after its approved cutoff.
+    if(probe&&options?.signal?.aborted)throw fault('origin_request_expired');
     if(staticLane&&!staticOpen(now()))throw staticFault('origin_static_window_closed',now(),60000);
     let promise;
     try {promise=Promise.resolve(fetchFn(url,options));} catch(e){promise=Promise.reject(e);}
     // Install a rejection handler before leaving the mutex.
     promise.catch(()=>{});
-    return {promise};
+    return {promise,probe};
     });
    }
    let response;
    try {response=await started.promise;}
    catch(e) {
-    await serial(()=>{ledger.failures++;if(ledger.failures>=cfg.failures)
+    await serial(()=>{if(started.probe)delete ledger.accessRecovery;ledger.failures++;if(ledger.failures>=cfg.failures)
      {cooldown('transport',now()+cfg.backoff);}save();});
     throw e;
    }
+   let validProbe=false,parsed;
+   if(started.probe&&response.status===200&&response.ok){try{parsed=await response.json();validProbe=validPredictionRows(parsed,probeStop(url,options,aux));}catch{}}
    await serial(()=>{
-    if(response.status===401 || response.status===403) ledger.blocked=true;
+    if(started.probe){
+     if(validProbe){ledger.accessSettleUntil=now()+ACCESS_SETTLE;if(ledger.accessRecovery.rejectedKind==='static')ledger.accessRecovery.state='static_review';else {ledger.blocked=false;delete ledger.accessRecovery;}}
+     else {ledger.blocked=true;delete ledger.accessRecovery;}
+    }
+    if(response.status===401 || response.status===403){
+     const existing=ledger.blocked,scope=readScope(url,options);let challenged=true;
+     try{if(typeof response.headers?.get==='function'){const challenge=response.headers.get('www-authenticate');challenged=challenge!==null&&challenge!==undefined;}}catch{}
+     const canRecover=!started.probe&&!existing&&!ledger.accessRecovery&&response.status===401&&cfg.accessRecovery&&scope&&(kind==='static'||probeStop(url,options,aux)!==null)&&!challenged&&(ledger.lastAccessProbeAt===undefined||ledger.lastStart-ledger.lastAccessProbeAt>=ACCESS_PROBE_INTERVAL);
+     ledger.blocked=true;
+     if(canRecover)ledger.accessRecovery={state:'cooldown',rejectedKind:kind,rejectedAt:ledger.lastStart,eligibleAt:ledger.lastStart+ACCESS_PAUSE,scope,configHash:configurationHash(),requestHash:requestHash(url,scope)};else delete ledger.accessRecovery;
+    }
     else if(response.status===429) {cooldown('rate_limit',now()+retryDelay(response.headers?.get?.('retry-after'),now()));}
     else if(response.ok) ledger.failures=0;
     else if(response.status>=400 && response.status<500 && response.status!==408) {
@@ -286,6 +346,7 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
      {cooldown('transport',now()+cfg.backoff);}}
     save();
    });
+   if(started.probe){if(!validProbe&&response.ok)throw fault('origin_access_blocked');if(validProbe)return {...response,json:async()=>parsed};}
    return response;
   } finally {release(aux,staticLane);}
  }
@@ -296,15 +357,16 @@ export function createOriginBudget({env=process.env, directory=env.LINE_DATA_DIR
   if(cfg.mode==='rate'){
    let v=null;try{if(ledger?.rate)v=rateView(ledger.rate,t,day,normalBusy());}catch{}
    const available=!!ledger&&!lost&&!closed&&!!v&&t>=ledger.lastStart;
-   if(v){const eligible=stamp=>stamp===null||ledger.blocked?null:new Date(Math.max(Date.parse(stamp),nextStart,ledger.cooldownUntil)).toISOString();
+   if(v){const eligible=stamp=>stamp===null||ledger.blocked&&!rtRecovered()?null:new Date(Math.max(Date.parse(stamp),nextStart,ledger.cooldownUntil,ledger.accessSettleUntil||0)).toISOString();
     v.rate.nextAvailableAt=eligible(v.rate.nextAvailableAt);v.rate.auxiliaryNextAvailableAt=eligible(v.rate.auxiliaryNextAvailableAt);}
-   return {mode:'rate',configured:cfg.configured,available,day,ledgerDay:ledger?.day||null,resetAt:null,telemetryResetAt:resetAt(t),
-    counts,limits:{total:null,static:cfg.staticRate?null:0,realtime:null},remaining:v?{total:v.remaining,static:available&&staticOpen(t)&&!ledger.blocked&&t>=ledger.cooldownUntil&&!normalBusy()&&active===0?Math.max(0,v.remaining-2):0,realtime:v.remaining}:null,
+   return {mode:'rate',configured:cfg.configured,available,access:recoveryState(t,available),day,ledgerDay:ledger?.day||null,resetAt:null,telemetryResetAt:resetAt(t),
+    counts,limits:{total:null,static:cfg.staticRate?null:0,realtime:null},remaining:v?{total:v.remaining,static:available&&staticOpen(t)&&!ledger.blocked&&ledger.accessRecovery?.state!=='static_review'&&t>=Math.max(ledger.cooldownUntil,ledger.accessSettleUntil||0)&&!normalBusy()&&active===0?Math.max(0,v.remaining-2):0,realtime:v.remaining}:null,
     ...(cfg.staticRate?{staticRate:{enabled:true,windowOpen:staticOpen(t),startHour:cfg.staticStart,endHour:cfg.staticEnd,reserve:2,...(cfg.adaptive?{adaptive:true,configuredWindowOpen:configuredStaticOpen(t),phase:adaptivePermit(t)?.phase||null,permitExpiresAt:adaptivePermit(t)?.expiresAt||null}:{})}}:{}),
     auxiliary:{limit:cfg.profile.auxRate&&cfg.profile.auxBurst?null:0,count:v?.auxCount??null,remaining:v?.auxRemaining??null},
-    rate:v?.rate??null,cooldownUntil:ledger?.cooldownUntil||null,cooldownReason:ledger?.cooldownReason||null,blocked:ledger?.blocked||false};
+    rate:v?.rate??null,cooldownUntil:Math.max(ledger?.cooldownUntil||0,ledger?.accessSettleUntil||0)||null,cooldownReason:(ledger?.accessSettleUntil||0)>Math.max(t,ledger?.cooldownUntil||0)?'access_recovery_settle':ledger?.cooldownReason||null,blocked:ledger?.blocked||false};
   }
-  return {configured:cfg.configured,available:!!ledger&&!lost&&!closed,
+  const available=!!ledger&&!lost&&!closed;
+  return {configured:cfg.configured,available,access:recoveryState(t,available),
    day,ledgerDay:ledger?.day || null,resetAt:resetAt(t),
    counts,limits:{total:cfg.total,static:cfg.staticMax,realtime:cfg.realtime},
    auxiliary:{limit:cfg.auxiliary,count:auxCount,remaining:auxCount===null?null:Math.max(0,Math.min(cfg.auxiliary-auxCount,cfg.total-counts.total,cfg.realtime-counts.realtime))},

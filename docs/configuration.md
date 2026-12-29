@@ -33,6 +33,7 @@ Detalle en [presupuesto del origen](static-efficiency.md#presupuesto-del-origen)
 | Variable | Por defecto | Función |
 | --- | --- | --- |
 | `ORIGIN_LIMIT_MODE` | `daily` | `daily`, límites diarios; `rate`, tasa sostenida |
+| `ORIGIN_ACCESS_RECOVERY_ENABLED` | `false` | Recuperación de acceso autorizada bajo demanda, de un solo intento; requiere modo `rate` y concurrencia 1 |
 | `ORIGIN_DAILY_MAX_REQUESTS` | `5000` | Consultas totales por día |
 | `ORIGIN_STATIC_DAILY_MAX_REQUESTS` | 60 % del total, máx. `3000` | Consultas estáticas por día |
 | `ORIGIN_REALTIME_DAILY_MAX_REQUESTS` | El resto del total, máx. `2000` | Consultas de tiempo real por día |

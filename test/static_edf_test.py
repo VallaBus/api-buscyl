@@ -52,6 +52,9 @@ class EDFTest(unittest.TestCase):
             b={'mode':'rate','available':True,'blocked':False,'cooldownUntil':0,'staticRate':{'enabled':True,'windowOpen':False,'startHour':12,'endHour':14}}
             self.assertFalse(co.run_pass(root,[LINES[0]],NS,{},3,'local',clock=lambda:NOW,read_budget=lambda _:b,execute=run));self.assertEqual(calls,[])
             b['staticRate']['windowOpen']=True
+            b['access']={'staticBlocked':True,'realtimeAllowed':True}
+            self.assertFalse(co.run_pass(root,[LINES[0]],NS,{},3,'local',clock=lambda:NOW,read_budget=lambda _:b,execute=run));self.assertEqual(calls,[])
+            b.pop('access')
             self.assertFalse(co.run_pass(root,[LINES[0]],NS,{},3,'local',clock=lambda:NOW,read_budget=lambda _:b,execute=run));self.assertEqual(len(calls),1)
             self.assertEqual(calls[0][0][-2:],['--collect-date',str(DAY)]);self.assertGreater(float(calls[0][1]['env']['LINE_STATIC_EDF_DEADLINE_UNIX']),NOW)
             st=work.read_envelope(Path(root)/'.static-edf-state.json');self.assertEqual(next(iter(st['attempts'].values()))['status'],'local_wait');self.assertFalse((Path(root)/'.origin-cooldown.json').exists())

@@ -46,7 +46,7 @@ def authority_window(budget,now,adaptive=False):
     if budget.get('mode')!='rate' or r.get('enabled') is not True:raise ValueError('shared static rate not explicitly enabled')
     if adaptive and r.get('adaptive') is not True:raise ValueError('adaptive origin authority not configured')
     if not adaptive and r.get('adaptive') is True:raise ValueError('adaptive permit scheduler required')
-    if budget.get('available') is not True or budget.get('blocked') or (budget.get('cooldownUntil') or 0)>now*1000 or r.get('configuredWindowOpen' if adaptive else 'windowOpen') is not True:return None
+    if budget.get('available') is not True or budget.get('blocked') or (budget.get('access') or {}).get('staticBlocked') is True or (budget.get('cooldownUntil') or 0)>now*1000 or r.get('configuredWindowOpen' if adaptive else 'windowOpen') is not True:return None
     end=r.get('endHour');start=r.get('startHour')
     if type(end) is not int or type(start) is not int or not 0<=start<end<=24:raise ValueError('invalid static rate window')
     current=dt.datetime.fromtimestamp(now,edf.ZONE);anchor=current.date()

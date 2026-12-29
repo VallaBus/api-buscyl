@@ -14,7 +14,7 @@ Compose usa init para recoger procesos huérfanos. El planificador y sus descend
 
 ## Desbloquear el acceso al origen
 
-Un 401 o 403 del origen bloquea todas las consultas, también tras reiniciar (`accessBlocked: true` en /v1/gtfs/status). Antes de desbloquear, compruebe la causa y que el acceso sigue autorizado. Después, con el servicio detenido:
+Por defecto, un 401 o 403 del origen bloquea todas las consultas, también tras reiniciar (`accessBlocked: true` en /v1/gtfs/status). Antes de desbloquear, compruebe la causa y que el acceso sigue autorizado. Después, con el servicio detenido:
 
 ```sh
 docker compose stop transit
@@ -22,4 +22,12 @@ docker compose run --rm transit node feeds/unblock-origin.mjs
 docker compose start transit
 ```
 
-El comando solo quita el bloqueo: conserva las consultas gastadas, los límites y las pausas. Se niega a actuar si el servicio sigue en marcha o si el registro no es válido por completo. No borre el ledger para desbloquear.
+El comando solo quita los bloqueos de acceso: conserva las consultas gastadas, los límites, las pausas y el último intento automático. Se niega a actuar si el servicio sigue en marcha o si el registro no es válido por completo. No borre el ledger para desbloquear.
+
+### Recuperación acotada opcional de consultas dinámicas
+
+Habilitar `ORIGIN_ACCESS_RECOVERY_ENABLED=true` solo si el operador de datos permite este tipo de comprobación puntual de acceso ya autorizado. Requiere `ORIGIN_LIMIT_MODE=rate`, `ORIGIN_MAX_CONCURRENT=1` y `LINE_AGGREGATE_RT_MODE=demand`. Está desactivada por defecto. Un 401 en una lectura GET pública sin desafío de autenticación puede dar lugar a una pausa de una hora. No se programará ninguna consulta por esa pausa: solo la siguiente solicitud ordinaria de estimaciones para una parada puede gastar un único intento, con la misma identidad, origen HTTPS y ruta de acceso, dentro de los límites existentes. Si el 401 fue de estimaciones, la comprobación requiere la misma solicitud ordinaria. El acceso rechazado a datos estáticos no se prueba mediante otro endpoint. Una respuesta 403, un desafío de autenticación o un bloqueo antiguo requieren revisión del operador.
+
+Solo una respuesta 200 con estimaciones válidas permite reanudar las consultas dinámicas normales de estimaciones y posiciones tras 15 segundos de estabilización. Si el primer rechazo fue estático, este permanece bloqueado hasta la revisión explícita del operador; el GTFS publicado no cambia. Si la comprobación vuelve a fallar, devuelve datos inválidos o no puede completarse, se mantiene el bloqueo. Como máximo se reserva un intento en 24 horas, también si se interrumpe el proceso antes de la respuesta. El ledger, las cuotas y las restricciones de la ventana estática nunca se reinician para esta comprobación.
+
+`/v1/ready` y `/v1/gtfs/status` incluyen `budget.access` y `originBudget.access` respectivamente, con `state`, `probeEligible`, `staticBlocked`, `realtimeAllowed` (cuando procede) y `retryAt`. La lectura de estado no solicita datos al origen. `authorization_review_required` y `static_authorization_review_required` requieren atención del operador; `authorization_cooldown` indica una posible comprobación futura, no un temporizador que genere tráfico. En recuperación RT parcial se conserva `blocked:true` en el ledger para que una versión anterior falle cerrada; la autorización RT resulta de `access.realtimeAllowed`. No modifique ni borre el ledger para abrir acceso. La disponibilidad del GTFS retenido se informa por separado.

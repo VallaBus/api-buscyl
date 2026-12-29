@@ -92,9 +92,9 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
       reset(p);return p;
     }catch{reset(null);throw Error('aggregate_unavailable');}
   }
-  function budgetError(){
+  function budgetError(allowRecovery=false){
     const b=getBudgetStatus(),t=now();
-    if(b.blocked)return 'origin_access_blocked';
+    if(b.blocked&&b.access?.realtimeAllowed!==true&&!(allowRecovery&&b.access?.probeEligible===true))return 'origin_access_blocked';
     if(Number.isFinite(b.cooldownUntil)&&b.cooldownUntil>t)return 'origin_cooldown';
     if(b.configured===false)return 'origin_budget_unconfigured';
     if(b.available===false)return 'origin_budget_unavailable';
@@ -201,12 +201,14 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
       while(!stopped&&pending.size){
         const p=await current().catch(()=>null);
         if(!p)break;
-        const blocked=budgetError();
+        const recovery=getBudgetStatus().access?.probeEligible===true;
+        const eligible=j=>j.kind===ETA&&j.admissionClass!=='auxiliary';
+        const blocked=budgetError(recovery&&[...pending.values()].some(eligible));
         if(blocked){for(const [k] of pending)failure(k,blocked,transientBudgetReason(blocked));pending.clear();break;}
         const rateMode=getBudgetStatus().mode==='rate',all=[...pending.values()];
         // In rate mode ordinary stop/GPS demand always precedes a queued
         // auxiliary. Legacy daily mode retains its original FIFO behavior.
-        const first=(rateMode?all.find(j=>j.admissionClass!=='auxiliary'):null)??all[0];if(!first)break;
+        const first=recovery?all.find(eligible):(rateMode?all.find(j=>j.admissionClass!=='auxiliary'):null)??all[0];if(!first)break;
         const group=all.filter(j=>j.kind===first.kind&&(!rateMode||first.admissionClass==='auxiliary'||j.admissionClass!=='auxiliary')).slice(0,first.kind===GPS?16:1);
         const active=[];
         for(const j of group){
@@ -227,7 +229,7 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
           if(j.kind===GPS)markFailure(j.key,'queue_expired','queue');pending.delete(j.key);counters.expired++;return false;
         });
         if(!dispatch.length)continue;
-        const denied=budgetError();if(denied){for(const j of dispatch){failure(j.key,denied,transientBudgetReason(denied));pending.delete(j.key);}continue;}
+        const denied=budgetError(dispatch.length===1&&eligible(dispatch[0]));if(denied){for(const j of dispatch){failure(j.key,denied,transientBudgetReason(denied));pending.delete(j.key);}continue;}
         // A normal request may have arrived while local scope validation was
         // awaiting; let it dispatch first before freezing auxiliary evidence.
         if(rateMode&&dispatch.every(j=>j.admissionClass==='auxiliary')&&[...pending.values()].some(j=>j.admissionClass!=='auxiliary'))continue;
@@ -418,7 +420,7 @@ export function createDemandRT({getPublishedInputs,getLineFeed,fetchEstimates,fe
     if(requested.some(id=>!plan.known.includes(id)))return err(400,'unknown_route_stop_or_shape');
     const pendingIds=[],availableIds=[],unavailableIds=[],rows=[];let queueFull=false;
     const active=new Set(plan.active);
-    const blocked=budgetError();
+    const blocked=budgetError(r.kind===ETA&&r.admissionClass!=='auxiliary');
     const auxBlocked=r.admissionClass==='auxiliary'?auxError():null;
     pruneAttempts();
     for(const id of requested){
