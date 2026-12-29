@@ -233,6 +233,34 @@ export function createService({
     return { ok: response.ok, status: response.status, headers: response.headers, json: async () => data };
   }
 
+  // Hits update LRU order but never the receipt time. Keep keys in receipt order
+  // per TTL class so a full cache need only check one candidate per class.
+  const received = { static: new Set(), schedule: new Set(), realtime: new Set() };
+  const receiptQueues = Object.entries(received);
+  function store(key, kind, data, at) {
+    const previous = entries.get(key);
+    if (previous) {
+      received[previous.kind].delete(key);
+      entries.delete(key);
+    }
+    entries.set(key, { data, at, kind });
+    received[kind].add(key);
+    if (entries.size <= maxEntries) return;
+
+    let victim = entries.keys().next().value;
+    for (const [category, keys] of receiptQueues) {
+      if (!keys.size) continue;
+      const oldest = keys.values().next().value;
+      // At the exact boundary a stale response can still cover a transient failure.
+      if (at - entries.get(oldest).at > ttl[category] + staleMs) {
+        victim = oldest;
+        break;
+      }
+    }
+    received[entries.get(victim).kind].delete(victim);
+    entries.delete(victim);
+  }
+
   // rememberMissing keeps an origin 404 for a single resource, so repeating the
   // request does not spend budget. Never use it for queries of several resources.
   async function cached(key, kind, load, { rememberMissing = false } = {}) {
@@ -253,9 +281,7 @@ export function createService({
         try {
           const data = await load();
           const at = now();
-          entries.delete(key);
-          entries.set(key, { data, at });
-          while (entries.size > maxEntries) entries.delete(entries.keys().next().value);
+          store(key, kind, data, at);
           return {
             data,
             meta: { source: 'origin', receivedAt: new Date(at).toISOString(), cache: 'refreshed' },
