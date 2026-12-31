@@ -171,16 +171,19 @@ class Journal:
             if type(state.get('serial')) is not int or state['serial']<0 or not isinstance(state.get('attempts'),dict) or len(state['attempts'])>MAX_JOBS:raise ValueError('invalid EDF journal')
             for k,v in state['attempts'].items():
                 if not isinstance(k,str) or not isinstance(v,dict) or type(v.get('serial')) is not int or not 1<=v['serial']<=state['serial'] or type(v.get('notBefore')) not in (int,float) or not math.isfinite(v['notBefore']):raise ValueError('invalid EDF attempt')
+                if v.get('status')=='semantic_timing' and (type(v.get('timingMask')) is not int or not 1<=v['timingMask']<=7 or not 0<=v['notBefore']<=4102444800):raise ValueError('invalid EDF timing deferral')
             self.state=state;return self
         except BaseException:self.__exit__(None,None,None);raise
     def __exit__(self,*args):
         self.lock.close()
     def next(self,jobs,now):
         return next((j for j in jobs if j.collectable and self.state['attempts'].get(j.key,{}).get('notBefore',0)<=now),None)
-    def record(self,job,now,status,not_before):
-        if status not in ('attempted','local_wait','provider_cooldown','blocked','failed','returned') or not math.isfinite(not_before) or not math.isfinite(now) or not_before<now:raise ValueError('invalid EDF journal outcome')
+    def record(self,job,now,status,not_before,*,timing_mask=None):
+        if status not in ('attempted','local_wait','provider_cooldown','blocked','failed','returned','semantic_timing') or not math.isfinite(not_before) or not math.isfinite(now) or not_before<now:raise ValueError('invalid EDF journal outcome')
+        if (status=='semantic_timing' and (type(timing_mask) is not int or not 1<=timing_mask<=7)) or (status!='semantic_timing' and timing_mask is not None):raise ValueError('invalid timing mask')
         self.state['serial']+=1
         self.state['attempts'][job.key]={'serial':self.state['serial'],'status':status,'notBefore':not_before}
+        if timing_mask is not None:self.state['attempts'][job.key]['timingMask']=timing_mask
         if len(self.state['attempts'])>MAX_JOBS:raise ValueError('EDF journal too large')
         work._atomic(self.path,self.state)
 

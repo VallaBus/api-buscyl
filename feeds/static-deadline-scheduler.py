@@ -68,6 +68,8 @@ def status(directory,p,state,detail=None,aggregate_enabled=False):
     all_jobs=p.get('jobs',[]);expected=p.get('expectedLineIds',[]);stamp=dt.datetime.now(dt.timezone.utc).isoformat();anchor=p['anchor'];end=p['dateTo']
     values={'anchor':anchor,'dateTo':end,'signature':p.get('signature'),'state':state,'checkedAt':stamp,
         'readyDates':len(p.get('valid',[])),'pendingDates':len(all_jobs),'noncollectable':sum(not j.collectable for j in all_jobs),'blockers':p.get('blockers',[]),'changedLines':len(p.get('changed',{})), 'expectedLines':len(expected),'verifiedLines':len(p.get('fingerprints',{}))}
+    values['semanticTimingDeferred']=p.get('semanticTimingDeferred',0)
+    values['semanticTimingRetryAt']=p.get('semanticTimingRetryAt')
     if detail:values['detail']=detail
     _json(Path(directory)/'.static-edf-status.json',values)
     line_status={};coverage=[];dates={str(dt.date.fromisoformat(anchor)+dt.timedelta(days=i)) for i in range((dt.date.fromisoformat(end)-dt.date.fromisoformat(anchor)).days+1)}
@@ -156,6 +158,10 @@ def run_pass(directory,rows,namespace,policy,days,base,clock=time.time,read_budg
         try:
             while cp.day_key(clock())==anchor:
                 now=clock();plan=edf.plan(directory,rows,namespace,anchor,days,now,policy,journal.state['attempts'])
+                deferrals=[journal.state['attempts'].get(j.key,{}) for j in plan['jobs']]
+                deferrals=[v['notBefore'] for v in deferrals if v.get('status')=='semantic_timing' and v['notBefore']>now]
+                plan['semanticTimingDeferred']=len(deferrals)
+                plan['semanticTimingRetryAt']=dt.datetime.fromtimestamp(min(deferrals),dt.timezone.utc).isoformat() if deferrals else None
                 if not night.enabled() and night.active_guard(directory,namespace,now):
                     status(directory,plan,'retained','night_guard_requires_resolution',aggregate_enabled);return False
                 budget=read_budget(base)
@@ -213,6 +219,8 @@ def run_pass(directory,rows,namespace,policy,days,base,clock=time.time,read_budg
                     journal.record(job,after,'returned',after+60);continue
                 if code in (75,76,78,79):
                     journal.record(job,after,{75:'provider_cooldown',76:'blocked',78:'blocked',79:'local_wait'}[code],after+60);status(directory,plan,'paused_authority','worker_deferred',aggregate_enabled);return False
+                if 81<=code<=87:
+                    journal.record(job,after,'semantic_timing',max(after,edf.midnight(anchor+dt.timedelta(days=1))),timing_mask=code-80);continue
                 journal.record(job,after,'failed',after+1800)
             return False
         finally:

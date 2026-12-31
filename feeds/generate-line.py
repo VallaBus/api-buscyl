@@ -1091,6 +1091,11 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         try:
             generate(args)
+        except checkpoints.ArrivalTimingMismatch as exc:
+            if args.collect_date and os.environ.get('LINE_STATIC_EDF_ENABLED')=='true':
+                print(f'Generation deferred by exact timing validation: {exc}',file=sys.stderr)
+                sys.exit(exc.exit_code)
+            raise
         except BudgetExhausted as exc:
             state = Path(args.output) / '.origin-budget-exhausted.json'
             temporary = state.with_suffix('.tmp')

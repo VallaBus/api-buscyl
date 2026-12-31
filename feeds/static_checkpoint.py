@@ -225,6 +225,17 @@ def validate_list(date,route,items,instant):
     return 'exact-list-v2'
 
 
+class ArrivalTimingMismatch(ValueError):
+    """Semantic mismatch only; no source payload or credential in diagnostic."""
+    def __init__(self,date,route,tid,first_delta,last_delta,decreasing):
+        self.mask=int(first_delta!=0)|2*int(last_delta!=0)|4*int(decreasing>0)
+        self.category=[name for bit,name in ((1,'first'),(2,'last'),(4,'nonmonotonic')) if self.mask&bit]
+        self.date=date
+        self.template=digest([route,tid])[:16]
+        super().__init__('checkpoint inconsistent trip/arrival times '+json.dumps({'date':date,'template':self.template,'categories':self.category,'firstDeltaSeconds':first_delta,'lastDeltaSeconds':last_delta,'decreasingPairs':decreasing},sort_keys=True,separators=(',',':')))
+    @property
+    def exit_code(self):return 80+self.mask
+
 def validate_arrivals(date,trip,items,stops,instant,official_route_stops=None):
     route=trip['iIdLineaTrayecto'];start,end=trip_times(trip,date,route,instant)
     if not isinstance(items,list) or not items:raise ValueError('checkpoint missing arrivals')
@@ -234,8 +245,9 @@ def validate_arrivals(date,trip,items,stops,instant,official_route_stops=None):
         if sid not in stops or type(order) is not int or order<0 or order in orders:raise ValueError('checkpoint invalid stop sequence')
         orders.add(order);used.add(sid);membership[order]=sid;at=instant(arrival['dtHora']);times.append(at)
         if (at.astimezone(ZONE).date()-service).days not in (0,1):raise ValueError('checkpoint invalid arrival service day')
-    if times[0]!=start or times[-1]!=end or any(a>b for a,b in zip(times,times[1:])):
-        raise ValueError('checkpoint inconsistent trip/arrival times')
+    first_delta=(times[0]-start).total_seconds();last_delta=(times[-1]-end).total_seconds();decreasing=sum(a>b for a,b in zip(times,times[1:]))
+    if first_delta or last_delta or decreasing:
+        raise ArrivalTimingMismatch(date,route,trip['iIdExpedicion'],first_delta,last_delta,decreasing)
     # Independently verified routeStops may already exist in a caller's context.
     # Do not perform an extra source request solely for this optimization. Exact
     # identity+date+trip timing+known stops still required without that metadata.
