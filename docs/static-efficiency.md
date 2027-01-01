@@ -37,6 +37,25 @@ Ejecute las pruebas con Node 24 y Python 3 con zoneinfo en Linux AMD64, con la r
 
 Guarde las capturas del origen y los registros fuera de este repositorio.
 
+### Expulsión de respuestas caducadas
+
+Cuando la caché HTTP se llena, se descarta primero una respuesta que ya no puede servirse ni durante un fallo transitorio. Si no la hay, se descarta la menos utilizada recientemente. A la edad exacta del TTL más `STALE_MAX_MS` la respuesta todavía sirve de respaldo. Una lectura nunca renueva su fecha de recepción.
+
+Para medir este cambio, use dos copias del repositorio con sus dependencias instaladas. Desde la copia modificada, asigne a `original` la ruta absoluta de la otra copia y ejecute con la red externa desactivada, dejando solo la interfaz local. El simulador lee el servicio y el generador del directorio de trabajo.
+
+```sh
+sim="$PWD/simulation/cache-eviction.mjs"
+for fecha in 2026-03-26 2026-10-22; do
+  datos=$(mktemp -d)
+  (cd "$original" && node "$sim" "$datos/reference" exact "$fecha")
+  (cd "$original" && node "$sim" "$datos/base" incremental "$fecha")
+  node "$sim" "$datos/installed" incremental "$fecha"
+  python3 simulation/check-cache-eviction.py "$datos"
+done
+```
+
+Cada día se precargan seis respuestas de topología y 494 estimaciones. Tras 76 segundos llegan seis consultas nuevas. Las estimaciones anteriores ya no sirven y la topología sigue vigente. La referencia exacta se genera sin esa precarga. Se comparan las ocho ventanas de 31 días, sus tablas GTFS completas y las instantáneas diarias. Entre las dos ejecuciones incrementales se comprueban también los metadatos y las horas de recepción de listas y llegadas. El tráfico se mide con un transporte sintético. El ahorro depende de que haya entradas caducadas al llenarse la caché.
+
 ## Puntos de control exactos (experimental, desactivado por defecto)
 
 `LINE_STATIC_CHECKPOINT_ENABLED=true` es un complemento experimental y opcional de `LINE_STATIC_MODE=incremental`. No puede combinarse con la reutilización entre fechas ni con plantillas, y exige TTL positivos para las recepciones de listas y llegadas. Guarda cada respuesta exacta y validada de listas y llegadas, con su recepción original, en un directorio `.exact-checkpoints-v1` por línea.
